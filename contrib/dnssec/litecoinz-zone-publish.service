@@ -1,0 +1,18 @@
+[Unit]
+Description=Validate and publish a fresh LitecoinZ DNS seed zone to BIND
+After=named.service
+
+[Service]
+Type=oneshot
+User=bind
+Group=bind
+Environment=PATH=/usr/sbin:/usr/bin
+ExecStart=/usr/bin/python3 /usr/local/libexec/litecoinz-publish-zone.py /var/lib/litecoinz-zone/seed.zone /var/lib/bind/litecoinz-signed/seed.zone dnsseed.litecoinz.org --max-age 300
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bind/litecoinz-signed
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0027
+TimeoutStartSec=75

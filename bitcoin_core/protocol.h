@@ -10,7 +10,7 @@
 #ifndef __INCLUDED_PROTOCOL_H__
 #define __INCLUDED_PROTOCOL_H__
 
-#include "coin.h"
+#include "../coin.h"
 #include "netbase.h"
 #include "serialize.h"
 #include <string>

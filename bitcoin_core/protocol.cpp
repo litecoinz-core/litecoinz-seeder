@@ -37,7 +37,7 @@ CMessageHeader::CMessageHeader(const char* pszCommand, unsigned int nMessageSize
 {
     memcpy(pchMessageStart, ::pchMessageStart, sizeof(pchMessageStart));
     memset(pchCommand, 0, sizeof(pchCommand));
-    memcpy(pchCommand, pszCommand, std::min(strlen(pszCommand), sizeof(pchCommand)));
+    memcpy(pchCommand, pszCommand, strnlen(pszCommand, sizeof(pchCommand)));
     nMessageSize = nMessageSizeIn;
     nChecksum = 0;
 }

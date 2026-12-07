@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include "fixedseeds.h"
 #include "version.h"
+#include "zone.h"
+#include <charconv>
 
 #include "bitcoin.h"
 #include "db.h"
@@ -39,6 +41,8 @@ public:
   const char *ipv4_proxy;
   const char *ipv6_proxy;
   std::set<uint64_t> filter_whitelist;
+  std::string knownBlockHex, zonefile, hostStorage, mboxStorage;
+  int noDNS = 0, zoneInterval = 120;
 
   CDnsSeedOpts() : nThreads(8), nDnsThreads(4), nPort(53), mbox(NULL), host(NULL), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL) {}
 
@@ -49,20 +53,7 @@ public:
     for (;;) {
       size_t end = list.find(',', start);
       std::string name = list.substr(start, end == std::string::npos ? end : end - start);
-      if (!name.empty() && name.back() == '.') name.pop_back();
-      if (name.empty() || name.size() > 253) return false;
-      size_t labelStart = 0;
-      for (size_t i = 0; i <= name.size(); ++i) {
-        if (i == name.size() || name[i] == '.') {
-          if (i == labelStart || i - labelStart > 63 ||
-              name[labelStart] == '-' || name[i-1] == '-') return false;
-          labelStart = i + 1;
-        } else {
-          char& c = name[i];
-          if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-          if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
-        }
-      }
+      if (!NormalizeDnsName(name)) return false;
       if (std::find(nameservers.begin(), nameservers.end(), name) == nameservers.end()) {
         // Bound the uncompressed RRset so it always fits the TCP reply buffer.
         if (nameservers.size() >= 8) return false;
@@ -73,6 +64,15 @@ public:
     }
   }
 
+  static int ParseInt(const char* raw, int min, int max, const char* option) {
+    std::string value(raw);
+    int n = 0;
+    auto [ptr, ec] = std::from_chars(value.data(), value.data()+value.size(), n);
+    if (ec != std::errc{} || ptr != value.data()+value.size() || n < min || n > max) {
+      fprintf(stderr, "Invalid %s (%d-%d).\n", option, min, max); exit(1);
+    }
+    return n;
+  }
   void ParseCommandLine(int argc, char **argv) {
     static const char *help = SEEDER_VERSION_BANNER "\n"
                               "Usage: %s -h <host> -n <ns> [-m <mbox>] [-t <threads>] [-p <port>]\n"
@@ -91,6 +91,10 @@ public:
                               "-k <ip:port>    IPV6 SOCKS5 proxy IP/Port\n"
                               "-w f1,f2,...    Allow these flag combinations as filters\n"
                               "--testnet       Use testnet\n"
+                              "--knownblock <hash>  Override LitecoinZ network checkpoint (64 hex digits)\n"
+                              "--nodns         Run crawler without the built-in DNS server\n"
+                              "--zonefile <path>  Atomically export unsigned DNS zone (requires -h, -n, -m)\n"
+                              "--zone-interval <seconds>  Export interval 10-86400 (default 120)\n"
                               "--wipeban       Wipe list of banned nodes\n"
                               "--wipeignore    Wipe list of ignored nodes\n"
                               "-V, --version   Show application version and exit\n"
@@ -116,11 +120,15 @@ public:
         {"wipeban", no_argument, &fWipeBan, 1},
         {"wipeignore", no_argument, &fWipeIgnore, 1},
         {"version", no_argument, 0, 'V'},
-        {"help", no_argument, 0, '?'},
+        {"knownblock", required_argument, 0, 'K'},
+        {"nodns", no_argument, &noDNS, 1},
+        {"zonefile", required_argument, 0, 'Z'},
+        {"zone-interval", required_argument, 0, 'I'},
+        {"help", no_argument, 0, 'H'},
         {0, 0, 0, 0}
       };
       int option_index = 0;
-      int c = getopt_long(argc, argv, "h:n:m:t:p:d:o:i:k:w:b:s:V?", long_options, &option_index);
+      int c = getopt_long(argc, argv, "h:n:m:t:p:d:o:i:k:w:b:s:VK:Z:I:?", long_options, &option_index);
       if (c == -1) break;
       switch (c) {
         case 'h': {
@@ -142,20 +150,17 @@ public:
         }
 
         case 't': {
-          int n = strtol(optarg, NULL, 10);
-          if (n > 0 && n < 1000) nThreads = n;
+          nThreads = ParseInt(optarg, 1, 999, "--threads");
           break;
         }
 
         case 'd': {
-          int n = strtol(optarg, NULL, 10);
-          if (n > 0 && n < 1000) nDnsThreads = n;
+          nDnsThreads = ParseInt(optarg, 1, 999, "--dnsthreads");
           break;
         }
 
         case 'p': {
-          int p = strtol(optarg, NULL, 10);
-          if (p > 0 && p < 65536) nPort = p;
+          nPort = ParseInt(optarg, 1, 65535, "--port");
           break;
         }
 
@@ -178,15 +183,22 @@ public:
         }
 
         case 'w': {
-          char* ptr = optarg;
-          while (*ptr != 0) {
-            unsigned long l = strtoul(ptr, &ptr, 0);
-            if (*ptr == ',') {
-                ptr++;
-            } else if (*ptr != 0) {
-                break;
+          std::string filters(optarg);
+          size_t start = 0;
+          for (;;) {
+            size_t end = filters.find(',', start);
+            std::string item = filters.substr(start, end == std::string::npos ? end : end-start);
+            uint64_t value = 0;
+            int base = 10;
+            if (item.starts_with("0x") || item.starts_with("0X")) { item.erase(0,2); base=16; }
+            auto [ptr, ec] = std::from_chars(item.data(), item.data()+item.size(), value, base);
+            if (item.empty() || ec != std::errc{} || ptr != item.data()+item.size() || !value) {
+              fprintf(stderr, "Invalid --filter.\n"); exit(1);
             }
-            filter_whitelist.insert(l);
+            filter_whitelist.insert(value);
+            if (filter_whitelist.size() > 32) { fprintf(stderr, "Too many filters (maximum 32).\n"); exit(1); }
+            if (end == std::string::npos) break;
+            start = end+1;
           }
           break;
         }
@@ -196,8 +208,13 @@ public:
           exit(0);
         }
 
+        case 'K': knownBlockHex = optarg; if (knownBlockHex.empty()) exit(1); break;
+        case 'Z': zonefile = optarg; if (zonefile.empty()) exit(1); break;
+        case 'I': zoneInterval = ParseInt(optarg, 10, 86400, "--zone-interval"); break;
+        case 'H': showHelp = true; break;
         case '?': {
-          showHelp = true;
+          if (optind > 0 && std::string(argv[optind-1]) == "-?") showHelp = true;
+          else { fprintf(stderr, "Invalid command line.\n"); exit(1); }
           break;
         }
       }
@@ -214,14 +231,26 @@ public:
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_COMPACT_FILTERS); // x448
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_BLOOM); // x40c
     }
-    if (optind != argc || (host && nameservers.empty())) {
-      fprintf(stderr, "Invalid command line (DNS requires -h, -n and -m).\n");
-      exit(1);
+    if (showHelp) { fprintf(stderr, help, argv[0]); exit(0); }
+    if (optind != argc || (((host && !noDNS) || !zonefile.empty()) && nameservers.empty())) {
+      fprintf(stderr, "Invalid command line (DNS requires -h, -n and -m).\n"); exit(1);
     }
-    if (showHelp) {
-      fprintf(stderr, help, argv[0]);
-      exit(0);
+    if (host) {
+      hostStorage = host;
+      if (!NormalizeDnsName(hostStorage) || hostStorage.size() > 236) {
+        fprintf(stderr, "Invalid DNS host.\n"); exit(1);
+      }
+      host = hostStorage.c_str();
     }
+    if (mbox) {
+      mboxStorage = mbox;
+      if (!NormalizeDnsName(mboxStorage)) { fprintf(stderr, "Invalid SOA mailbox.\n"); exit(1); }
+      mbox = mboxStorage.c_str();
+    }
+    if (!zonefile.empty() && (!host || !mbox || nameservers.empty())) {
+      fprintf(stderr, "--zonefile requires -h, -n and -m.\n"); exit(1);
+    }
+
   }
 };
 
@@ -398,6 +427,20 @@ extern "C" void* ThreadSeeder(void* data) {
   return nullptr;
 }
 
+static void* ThreadZoneExport(void* data) {
+  const ZoneConfig& config = *static_cast<ZoneConfig*>(data);
+  for (;;) {
+    Sleep(config.interval * 1000);
+    try {
+      uint32_t serial = ExportZone(config, db);
+      printf("ZONE_EXPORT serial=%" PRIu32 " path=%s\n", serial, config.path.c_str());
+    } catch (const std::exception& e) {
+      fprintf(stderr, "ZONE_EXPORT_FAILED path=%s reason=%s\n", config.path.c_str(), e.what());
+    }
+  }
+  return nullptr;
+}
+
 static void StartThread(void* (*fn)(void*), void* arg) {
   pthread_t thread;
   int ret = pthread_create(&thread, nullptr, fn, arg);
@@ -433,26 +476,27 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Tor v2 is obsolete and not supported by this seeder.\n");
     return 1;
   }
-  if (opts.ipv4_proxy) {
-    CService service(opts.ipv4_proxy, 9050);
-    if (service.IsValid()) {
-      printf("Using IPv4 proxy at %s\n", service.ToStringIPPort().c_str());
-      SetProxy(NET_IPV4, service);
+  for (auto [network, address] : {std::pair{NET_IPV4, opts.ipv4_proxy}, std::pair{NET_IPV6, opts.ipv6_proxy}}) {
+    if (!address) continue;
+    CService service;
+    if (!LookupNumeric(address, service, 9050) || !service.IsValid() || !service.GetPort() || !SetProxy(network, service)) {
+      fprintf(stderr, "Invalid SOCKS proxy address (numeric IP[:port] required).\n"); return 1;
     }
+    printf("Using IPv%d proxy at %s\n", network == NET_IPV4 ? 4 : 6, service.ToStringIPPort().c_str());
   }
-  if (opts.ipv6_proxy) {
-    CService service(opts.ipv6_proxy, 9050);
-    if (service.IsValid()) {
-      printf("Using IPv6 proxy at %s\n", service.ToStringIPPort().c_str());
-      SetProxy(NET_IPV6, service);
-    }
-  }
-  bool fDNS = true;
+  bool fDNS = !opts.noDNS;
   if (opts.fUseTestNet) {
       printf("Using testnet.\n");
       std::copy(std::begin(pchMessageStart_testnet), std::end(pchMessageStart_testnet), std::begin(pchMessageStart));
       fTestNet = true;
   }
+  try {
+    knownBlock = wire::parse_hash(opts.knownBlockHex.empty() ?
+        (fTestNet ? TESTNET_KNOWN_BLOCK : MAINNET_KNOWN_BLOCK) : opts.knownBlockHex);
+  } catch (const std::exception& e) {
+    fprintf(stderr, "Invalid --knownblock: %s\n", e.what()); return 1;
+  }
+  printf("CHECKPOINT network=%s hash=%s\n", fTestNet ? "testnet" : "mainnet", wire::hex_hash(knownBlock).c_str());
   if (opts.nameservers.empty()) {
     printf("No nameserver set. Not starting DNS server.\n");
     fDNS = false;
@@ -500,6 +544,16 @@ int main(int argc, char **argv) {
   }
   // Start with an immediate bootstrap; no dependency on our own DNS zone.
   Bootstrap(opts);
+  ZoneConfig zoneConfig;
+  if (!opts.zonefile.empty()) {
+    zoneConfig = {opts.zonefile, opts.host, opts.mbox, opts.nameservers, opts.filter_whitelist, opts.zoneInterval};
+    // Validate the path and create an initial (possibly empty) zone before workers start.
+    try {
+      uint32_t serial = ExportZone(zoneConfig, db);
+      printf("ZONE_EXPORT serial=%" PRIu32 " path=%s\n", serial, zoneConfig.path.c_str());
+    } catch (const std::exception& e) { fprintf(stderr, "Cannot export zone: %s\n", e.what()); return 1; }
+    StartThread(ThreadZoneExport, &zoneConfig);
+  }
   StartThread(ThreadSeeder, &opts);
   for (int i = 0; i < opts.nThreads; ++i) StartThread(ThreadCrawler, &opts.nThreads);
   printf("Started %d crawler threads\n", opts.nThreads);

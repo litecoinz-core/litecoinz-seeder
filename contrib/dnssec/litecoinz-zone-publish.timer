@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish LitecoinZ DNS seed snapshots to BIND
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+Unit=litecoinz-zone-publish.service
+
+[Install]
+WantedBy=timers.target

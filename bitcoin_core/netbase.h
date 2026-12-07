@@ -6,6 +6,7 @@
 
 #include <string>
 #include <vector>
+#include <chrono>
 
 #include "serialize.h"
 #include "compat.h"
@@ -142,7 +143,12 @@ bool LookupHostNumeric(const char *pszName, std::vector<CNetAddr>& vIP, unsigned
 bool Lookup(const char *pszName, CService& addr, int portDefault = 0, bool fAllowLookup = true);
 bool Lookup(const char *pszName, std::vector<CService>& vAddr, int portDefault = 0, bool fAllowLookup = true, unsigned int nMaxSolutions = 0);
 bool LookupNumeric(const char *pszName, CService& addr, int portDefault = 0);
-bool ConnectSocket(const CService &addr, SOCKET& hSocketRet, int nTimeout = nConnectTimeout);
+using SocketDeadline = std::chrono::steady_clock::time_point;
+// 1=ready (including read-side EOF), 0=deadline, -1=error.
+int SocketWait(SOCKET sock, short events, SocketDeadline deadline);
+bool SocketSendAll(SOCKET sock, const void* data, size_t size, SocketDeadline deadline);
+bool ConnectSocket(const CService &addr, SOCKET& hSocketRet, int nTimeout = nConnectTimeout,
+                   SocketDeadline deadline = SocketDeadline::max());
 bool ConnectSocketByName(CService &addr, SOCKET& hSocketRet, const char *pszDest, int portDefault = 0, int nTimeout = nConnectTimeout);
 
 #endif

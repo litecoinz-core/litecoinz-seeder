@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <bit>
 #include <math.h>
 
 #include <set>
@@ -13,6 +14,9 @@
 #include "protocol.h"
 #include "util.h"
 
+// The historical on-disk v0/v5 format is the little-endian Linux LP64 layout.
+static_assert(std::endian::native == std::endian::little && sizeof(int)==4 && sizeof(time_t)==8 && sizeof(float)==4,
+              "Legacy peer database requires little-endian Linux with 64-bit time_t");
 #define MIN_RETRY 300
 
 #define REQUIRE_VERSION 170002
@@ -283,7 +287,7 @@ public:
       } else {
         CAddrDb *db = const_cast<CAddrDb*>(this);
         db->nId = 0;
-        int n;
+        int n = 0;
         READWRITE(n);
         if (n < 0 || n > 100000) throw std::ios_base::failure("invalid database count");
         for (int i=0; i<n; i++) {

@@ -20,6 +20,14 @@ VERSION = '.'.join(re.search(r'^#define SEEDER_VERSION_' + part + r' (\d+)$',
                    for part in ('MAJOR', 'MINOR', 'PATCH'))
 BANNER = 'LitecoinZ Seeder v' + VERSION
 USER_AGENT = ('/litecoinz-seeder:' + VERSION + '/').encode('ascii')
+FIXTURES = pathlib.Path(__file__).parent / 'fixtures'
+
+def header_fixture(testnet=False):
+    name = 'testnet' if testnet else 'mainnet'
+    return bytes.fromhex((FIXTURES / (name + '-genesis-header.hex')).read_text())
+
+def header_hash(header):
+    return hashlib.sha256(hashlib.sha256(header).digest()).digest()
 
 
 def test_version():
@@ -65,7 +73,7 @@ def address(ip, port):
     return struct.pack('<Q', 0x409) + b'\0'*10 + b'\xff\xff' + socket.inet_aton(ip) + struct.pack('>H', port)
 
 
-def mock_peer(listener, magic, height, errors):
+def mock_peer(listener, magic, height, errors, header):
     try:
         peer, _ = listener.accept()
         with peer:
@@ -83,7 +91,10 @@ def mock_peer(listener, magic, height, errors):
             version += struct.pack('<Q', 12345678) + bytes([len(sub)]) + sub + struct.pack('<i?', height, False)
             peer.sendall(message(magic, 'version', version) + message(magic, 'verack'))
             assert read_message(peer, magic)[0] == b'verack'
+            cmd, req = read_message(peer, magic)
+            assert cmd == b'getheaders' and req == struct.pack('<i', 170015) + b'\0' + header_hash(header), (cmd, req.hex())
             assert read_message(peer, magic)[0] == b'getaddr'
+            peer.sendall(message(magic, 'headers', b'\x01' + header + b'\0'))
             nonce = struct.pack('<Q', 1234)
             peer.sendall(message(magic, 'ping', nonce))
             assert read_message(peer, magic) == (b'pong', nonce)
@@ -275,6 +286,7 @@ def test_edns(port, expected_ns, soa, large):
 def run(testnet, ns_args, expected_ns, truncated=False):
     magic = bytes.fromhex('fe90865d' if testnet else 'd8cfcd93')
     height = 700000
+    header = header_fixture(testnet)
     errors = []
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener, socket.socket() as reservation:
         listener.bind(('127.0.0.1', 0))
@@ -283,11 +295,12 @@ def run(testnet, ns_args, expected_ns, truncated=False):
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
         reservation.close()
-        t = threading.Thread(target=mock_peer, args=(listener, magic, height, errors), daemon=True)
+        t = threading.Thread(target=mock_peer, args=(listener, magic, height, errors, header), daemon=True)
         t.start()
         args = [str(BIN), '--host', HOST, '--mbox', 'hostmaster.example.com',
                 '--bind', '127.0.0.1', '--port', str(port), '--threads', '1', '--dnsthreads', '1',
-                '--seednode', '127.0.0.1:' + str(listener.getsockname()[1])]
+                '--seednode', '127.0.0.1:' + str(listener.getsockname()[1]),
+                '--knownblock', header_hash(header)[::-1].hex()]
         args += ns_args
         if testnet:
             args.append('--testnet')
@@ -353,7 +366,7 @@ def run(testnet, ns_args, expected_ns, truncated=False):
             assert len(rows) == 2 and '00000409' in rows[1], rows
             # The loopback peer is never publishable.
             assert rows[1].split()[1] == '0', rows
-            print('PASS:', 'testnet' if testnet else 'mainnet', 'P2P version/verack/getaddr/ping; UDP/TCP DNS NS/SOA/NODATA/NXDOMAIN; shutdown persistence', 'NS count=' + str(len(expected_ns)))
+            print('PASS:', 'testnet' if testnet else 'mainnet', 'P2P version/verack/getheaders/headers/getaddr/ping; UDP/TCP DNS NS/SOA/NODATA/NXDOMAIN; shutdown persistence', 'NS count=' + str(len(expected_ns)))
 
 
 if __name__ == '__main__':

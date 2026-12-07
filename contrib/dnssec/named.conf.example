@@ -1,0 +1,10 @@
+// Example only. Set recursion no; minimal-responses yes; and allow-transfer { none; } in options.
+// This is a primary. Configure authenticated transfers to a secondary separately.
+zone "dnsseed.litecoinz.org" {
+    type primary;
+    file "/var/lib/bind/litecoinz-signed/seed.zone";
+    key-directory "/var/lib/bind/litecoinz-keys";
+    dnssec-policy default;
+    inline-signing yes;
+    max-journal-size 10m;
+};

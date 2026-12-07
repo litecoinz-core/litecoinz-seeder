@@ -7,3 +7,7 @@ dnsstats.log
 dnsstats-testnet.log
 
 /tests/test_dns
+
+/tests/test_wire
+__pycache__/
+/tests/test_socket

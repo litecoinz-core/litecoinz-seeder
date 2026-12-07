@@ -3,7 +3,7 @@
 
 // Application release version, independent of the P2P and database formats.
 #define SEEDER_VERSION_MAJOR 0
-#define SEEDER_VERSION_MINOR 2
+#define SEEDER_VERSION_MINOR 3
 #define SEEDER_VERSION_PATCH 0
 
 #define SEEDER_STRINGIFY_IMPL(x) #x
