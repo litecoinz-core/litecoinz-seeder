@@ -12,7 +12,7 @@ jobs:
       matrix:
         compiler: [g++, clang++]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y build-essential clang libboost-dev libssl-dev python3 bind9-utils
       - run: make -j2 CXX=${{ matrix.compiler }}
       - run: make test CXX=${{ matrix.compiler }}
@@ -20,7 +20,7 @@ jobs:
   sanitizers:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y build-essential clang libboost-dev libssl-dev python3 bind9-utils
       - name: ASan and UBSan
         env:
@@ -33,6 +33,6 @@ jobs:
   docker:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -f contrib/doker/Dockerfile -t litecoinz-seeder:ci .
       - run: docker run --rm litecoinz-seeder:ci --version
