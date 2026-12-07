@@ -295,11 +295,21 @@ static ssize_t dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
     else ++outbuf[7];
   };
   // NS and SOA belong to the delegated zone apex, not each filtered label.
-  if (apex && (typ == TYPE_NS || typ == QTYPE_ANY))
-    answer(write_record_ns(&outpos, outend, "", 12, CLASS_IN, opt->nsttl, opt->ns));
+  if (apex && (typ == TYPE_NS || typ == QTYPE_ANY)) {
+    // Never return a partial NS RRset: roll it back if UDP space runs out.
+    unsigned char* start = outpos;
+    for (const auto& ns : opt->nameservers) {
+      if (write_record_ns(&outpos, outend, "", 12, CLASS_IN, opt->nsttl, ns.c_str())) {
+        outpos = start;
+        outbuf[2] |= 2; // TC: retry over TCP for the complete RRset.
+        break;
+      }
+    }
+    if (!(outbuf[2] & 2)) outbuf[7] += opt->nameservers.size();
+  }
   if (apex && (typ == TYPE_SOA || typ == QTYPE_ANY))
     answer(write_record_soa(&outpos, outend, "", 12, CLASS_IN, opt->nsttl,
-                            opt->ns, opt->mbox, 1, 3600, 600, 86400, 60));
+                            opt->nameservers.front().c_str(), opt->mbox, 2, 3600, 600, 86400, 60));
   for (int n = 0; n < naddr && n < 32; ++n) {
     int ret = addr[n].v == 4 ? write_record_a(&outpos, outend, "", 12, CLASS_IN, opt->datattl, &addr[n])
                               : write_record_aaaa(&outpos, outend, "", 12, CLASS_IN, opt->datattl, &addr[n]);
@@ -309,7 +319,7 @@ static ssize_t dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   if (!outbuf[7] && !(outbuf[2] & 2)) {
     // Short negative caching is important during cold bootstrap.
     if (write_record_soa(&outpos, outend, opt->host, -1, CLASS_IN, 60,
-                         opt->ns, opt->mbox, 1, 3600, 600, 86400, 60)) outbuf[2] |= 2;
+                         opt->nameservers.front().c_str(), opt->mbox, 2, 3600, 600, 86400, 60)) outbuf[2] |= 2;
     else ++outbuf[9];
   }
   return outpos - outbuf;
@@ -395,6 +405,10 @@ static int bind_socket(dns_opt_t* opt, int type) {
 }
 
 bool dns_start(dns_opt_t* opt, int workers) {
+  if (opt->nameservers.empty()) {
+    fprintf(stderr, "DNS requires at least one nameserver.\n");
+    return false;
+  }
   static DnsWorker udp, tcp;
   udp = {opt, bind_socket(opt, SOCK_DGRAM)};
   if (udp.fd < 0) return false;

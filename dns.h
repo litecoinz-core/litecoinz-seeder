@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <string>
+#include <vector>
 
 struct addr_t {
     int v;
@@ -17,7 +19,8 @@ struct dns_opt_t {
   int datattl;
   int nsttl;
   const char *host;
-  const char *ns;
+  // Ordered zone-wide NS RRset; the first name is the common SOA MNAME.
+  std::vector<std::string> nameservers;
   const char *mbox;
   const char *bindAddress;
   // Return -1 for an unknown name, otherwise the number of eligible addresses.

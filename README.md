@@ -44,10 +44,30 @@ cd ~/seeder-state
 ```
 
 Replace `ns.example.com` with the actual authoritative nameserver hostname for
-production. Its A/AAAA record must point to the server running this seeder, and
-the parent DNS zone must delegate `dnsseed.litecoinz.org` to that hostname using
-an NS record. Set glue records if required. The SOA mailbox uses a dot instead of
+production. Each nameserver's A/AAAA record must point to its own server, and
+the parent DNS zone must delegate `dnsseed.litecoinz.org` to every authoritative
+nameserver using NS records. Set glue records if required. The SOA mailbox uses a dot instead of
 `@`. Do not replace the DNS delegation with a static A record on the seed zone.
+
+### Independent authoritative seeders (active/active)
+
+Configure the **same ordered nameserver list**, seed host and mailbox on every
+instance. `--ns` accepts a comma-separated list or repeated arguments (up to
+8 distinct hostnames). The first name is the SOA MNAME for all positive and
+negative responses. A single `--ns` still works. The SOA serial is 2 in this
+release; databases remain independent and no zone transfers are required.
+
+For the systemd unit, use the same value of `SEED_NS` on both servers:
+
+```sh
+SEED_NS=ns-seeder1.litecoinz.org,ns-seeder2.litecoinz.org
+```
+
+Only `SEED_BIND` differs (the local public IP on each VPS). Publish DNS-only A
+records for both names and matching NS records in the parent zone. Check the
+complete apex NS RRset and SOA directly against each server before changing the
+parent delegation. Peer A/AAAA responses can differ as each crawler independently
+validates its own peer set. No shared database or changes to the wallet are needed.
 
 Check responses using `dig`:
 

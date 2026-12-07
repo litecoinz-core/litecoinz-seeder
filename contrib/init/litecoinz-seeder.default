@@ -1,4 +1,5 @@
-# Replace SEED_NS with the actual delegated nameserver hostname before installing.
+# Replace SEED_NS with the actual delegated nameserver hostname(s), comma-separated.
+# All instances must use the same ordered list; the first is SOA MNAME.
 SEED_HOST=dnsseed.litecoinz.org
 SEED_NS=ns.example.com
 SEED_MBOX=hostmaster.litecoinz.org

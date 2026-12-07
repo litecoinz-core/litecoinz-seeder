@@ -30,7 +30,7 @@ public:
   int fWipeBan;
   int fWipeIgnore;
   const char *mbox;
-  const char *ns;
+  std::vector<std::string> nameservers;
   const char *host;
   const char *tor;
   const char *bindAddress = "::";
@@ -39,7 +39,38 @@ public:
   const char *ipv6_proxy;
   std::set<uint64_t> filter_whitelist;
 
-  CDnsSeedOpts() : nThreads(8), nDnsThreads(4), nPort(53), mbox(NULL), ns(NULL), host(NULL), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL) {}
+  CDnsSeedOpts() : nThreads(8), nDnsThreads(4), nPort(53), mbox(NULL), host(NULL), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL) {}
+
+  // Allow a comma-separated list (including in systemd's SEED_NS), or
+  // repeated --ns arguments. Normalize names and preserve the first as MNAME.
+  bool AddNameservers(const std::string& list) {
+    size_t start = 0;
+    for (;;) {
+      size_t end = list.find(',', start);
+      std::string name = list.substr(start, end == std::string::npos ? end : end - start);
+      if (!name.empty() && name.back() == '.') name.pop_back();
+      if (name.empty() || name.size() > 253) return false;
+      size_t labelStart = 0;
+      for (size_t i = 0; i <= name.size(); ++i) {
+        if (i == name.size() || name[i] == '.') {
+          if (i == labelStart || i - labelStart > 63 ||
+              name[labelStart] == '-' || name[i-1] == '-') return false;
+          labelStart = i + 1;
+        } else {
+          char& c = name[i];
+          if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+          if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+        }
+      }
+      if (std::find(nameservers.begin(), nameservers.end(), name) == nameservers.end()) {
+        // Bound the uncompressed RRset so it always fits the TCP reply buffer.
+        if (nameservers.size() >= 8) return false;
+        nameservers.push_back(name);
+      }
+      if (end == std::string::npos) return true;
+      start = end + 1;
+    }
+  }
 
   void ParseCommandLine(int argc, char **argv) {
     static const char *help = "litecoinz-seeder\n"
@@ -47,7 +78,7 @@ public:
                               "\n"
                               "Options:\n"
                               "-h <host>       Hostname of the DNS seed\n"
-                              "-n <ns>         Hostname of the nameserver\n"
+                              "-n <ns[,ns...]> Authoritative nameservers (repeatable); first is SOA MNAME\n"
                               "-m <mbox>       E-Mail address reported in SOA records\n"
                               "-t <threads>    Number of crawlers to run in parallel (default 8)\n"
                               "-d <threads>    Number of DNS server threads (default 4)\n"
@@ -100,7 +131,10 @@ public:
         }
 
         case 'n': {
-          ns = optarg;
+          if (!AddNameservers(optarg)) {
+            fprintf(stderr, "Invalid --ns list: expected 1-8 distinct DNS hostnames.\n");
+            exit(1);
+          }
           break;
         }
 
@@ -172,7 +206,7 @@ public:
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_COMPACT_FILTERS); // x448
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_BLOOM); // x40c
     }
-    if (optind != argc || (host && !ns)) {
+    if (optind != argc || (host && nameservers.empty())) {
       fprintf(stderr, "Invalid command line (DNS requires -h, -n and -m).\n");
       exit(1);
     }
@@ -410,7 +444,7 @@ int main(int argc, char **argv) {
       std::copy(std::begin(pchMessageStart_testnet), std::end(pchMessageStart_testnet), std::begin(pchMessageStart));
       fTestNet = true;
   }
-  if (!opts.ns) {
+  if (opts.nameservers.empty()) {
     printf("No nameserver set. Not starting DNS server.\n");
     fDNS = false;
   }
@@ -441,7 +475,7 @@ int main(int argc, char **argv) {
   }
   if (fDNS) {
     dnsOptions.host = opts.host;
-    dnsOptions.ns = opts.ns;
+    dnsOptions.nameservers = opts.nameservers;
     dnsOptions.mbox = opts.mbox;
     dnsOptions.datattl = 60;
     dnsOptions.nsttl = 3600;
@@ -450,6 +484,10 @@ int main(int argc, char **argv) {
     dnsOptions.cb = GetIPList;
     if (!dns_start(&dnsOptions, opts.nDnsThreads)) return 1;
     printf("DNS listening on %s port %d (UDP/TCP) for %s\n", opts.bindAddress, opts.nPort, opts.host);
+    printf("DNS zone nameservers=");
+    for (size_t i = 0; i < opts.nameservers.size(); ++i)
+      printf("%s%s", i ? "," : "", opts.nameservers[i].c_str());
+    printf(" soa_mname=%s\n", opts.nameservers.front().c_str());
   }
   // Start with an immediate bootstrap; no dependency on our own DNS zone.
   Bootstrap(opts);

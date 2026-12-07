@@ -11,6 +11,7 @@ import time
 
 BIN = pathlib.Path(__file__).resolve().parents[1] / 'litecoinz-seeder'
 HOST = 'dnsseed.litecoinz.org'
+NS = ['ns-seeder1.litecoinz.org', 'ns-seeder2.litecoinz.org']
 
 
 def read_exact(sock, n):
@@ -65,7 +66,59 @@ def mock_peer(listener, magic, height, errors):
         errors.append(e)
 
 
-def dns_query(port, name, typ=1, tcp=False):
+def dns_name(packet, offset):
+    labels = []
+    end = None
+    while True:
+        length = packet[offset]
+        if length == 0:
+            return '.'.join(labels), end if end is not None else offset + 1
+        if length & 0xc0 == 0xc0:
+            if end is None:
+                end = offset + 2
+            target = ((length & 0x3f) << 8) | packet[offset+1]
+            assert target < offset
+            offset = target
+            continue
+        assert length <= 63
+        offset += 1
+        labels.append(packet[offset:offset+length].decode())
+        offset += length
+
+
+def dns_records(response):
+    _, _, questions, answers, authority, additional = struct.unpack('>6H', response[:12])
+    pos = 12
+    for _ in range(questions):
+        _, pos = dns_name(response, pos)
+        pos += 4
+    sections = []
+    for count in (answers, authority, additional):
+        records = []
+        for _ in range(count):
+            owner, pos = dns_name(response, pos)
+            typ, cls, ttl, size = struct.unpack_from('>HHIH', response, pos)
+            pos += 10
+            end = pos + size
+            assert cls == 1 and end <= len(response)
+            if typ == 2:
+                data, pos = dns_name(response, pos)
+            elif typ == 6:
+                mname, pos = dns_name(response, pos)
+                rname, pos = dns_name(response, pos)
+                data = (mname, rname, *struct.unpack_from('>5I', response, pos))
+                pos += 20
+            else:
+                data = response[pos:end]
+                pos = end
+            assert pos == end
+            records.append((owner, typ, ttl, data))
+        sections.append(records)
+    assert pos == len(response)
+    return sections
+
+
+def dns_query(port, name, typ=1, tcp=False, records=False):
     question = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
     data = struct.pack('>6H', 0x1234, 0x100, 1, 0, 0, 0) + question + struct.pack('>HH', typ, 1)
     with socket.socket(type=socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
@@ -79,10 +132,12 @@ def dns_query(port, name, typ=1, tcp=False):
             response = sock.recv(4096)
     ident, flags, questions, answers, authority, _ = struct.unpack('>6H', response[:12])
     assert ident == 0x1234 and flags & 0x8000 and not flags & 0x80
+    if records:
+        return flags, *dns_records(response)
     return flags, questions, answers, authority
 
 
-def run(testnet):
+def run(testnet, ns_args, expected_ns, truncated=False):
     magic = bytes.fromhex('fe90865d' if testnet else 'd8cfcd93')
     height = 700000
     errors = []
@@ -95,9 +150,10 @@ def run(testnet):
         reservation.close()
         t = threading.Thread(target=mock_peer, args=(listener, magic, height, errors), daemon=True)
         t.start()
-        args = [str(BIN), '--host', HOST, '--ns', 'ns.example.com', '--mbox', 'hostmaster.example.com',
+        args = [str(BIN), '--host', HOST, '--mbox', 'hostmaster.example.com',
                 '--bind', '127.0.0.1', '--port', str(port), '--threads', '1', '--dnsthreads', '1',
                 '--seednode', '127.0.0.1:' + str(listener.getsockname()[1])]
+        args += ns_args
         if testnet:
             args.append('--testnet')
         with open(pathlib.Path(tmp) / 'log', 'w+') as log:
@@ -105,23 +161,38 @@ def run(testnet):
             try:
                 for _ in range(50):
                     try:
-                        flags, q, a, ns = dns_query(port, HOST, 2)
-                        assert flags & 0x400 and q == 1 and a == 1
+                        flags, q, a, ns = dns_query(port, HOST, 2, tcp=True)
+                        assert flags & 0x400 and q == 1 and a == len(expected_ns)
                         break
                     except (OSError, EOFError):
                         assert p.poll() is None
                         time.sleep(.1)
                 else:
                     raise AssertionError('DNS not started')
+                soa = (expected_ns[0], 'hostmaster.example.com', 2, 3600, 600, 86400, 60)
+                expected_records = [(HOST, 2, 3600, name) for name in expected_ns]
                 for tcp in (False, True):
-                    flags, q, a, ns = dns_query(port, 'x9.' + HOST, tcp=tcp)
-                    assert flags & 0x400 and flags & 15 == 0 and a == 0 and ns == 1
-                    flags, q, a, ns = dns_query(port, 'x99.' + HOST, tcp=tcp)
-                    assert flags & 15 == 3 and ns == 1
+                    flags, answers, authority, _ = dns_query(port, HOST, typ=2, tcp=tcp, records=True)
+                    assert flags & 0x400 and flags & 15 == 0 and not authority
+                    if truncated and not tcp:
+                        assert flags & 0x200 and not answers  # no partial RRset
+                    else:
+                        assert not flags & 0x200 and answers == expected_records, answers
+                    flags, answers, authority, _ = dns_query(port, HOST, typ=6, tcp=tcp, records=True)
+                    assert flags & 0x400 and flags & 15 == 0 and answers == [(HOST, 6, 3600, soa)]
+                    assert not authority
+                    flags, answers, authority, _ = dns_query(port, HOST, typ=255, tcp=tcp, records=True)
+                    assert flags & 0x400 and flags & 15 == 0
+                    if not (truncated and not tcp):
+                        assert answers == expected_records + [(HOST, 6, 3600, soa)]
+                    else:
+                        assert flags & 0x200 and all(rr[1] != 2 for rr in answers)
+                    for label, typ, rcode in [('x9.', 1, 0), ('x99.', 1, 3), ('x9.', 2, 0), ('x9.', 6, 0)]:
+                        flags, answers, authority, _ = dns_query(port, label + HOST, typ=typ, tcp=tcp, records=True)
+                        assert flags & 0x400 and flags & 15 == rcode and not answers
+                        assert authority == [(HOST, 6, 60, soa)]
                     flags, q, a, ns = dns_query(port, 'unrelated.example.com', tcp=tcp)
                     assert flags & 15 == 5
-                    flags, q, a, ns = dns_query(port, HOST, typ=6, tcp=tcp)
-                    assert flags & 15 == 0 and a == 1
                 t.join(12)
                 assert not t.is_alive() and not errors, errors
                 # The mock has completed its handshake; allow the worker to commit.
@@ -143,9 +214,20 @@ def run(testnet):
             assert len(rows) == 2 and '00000409' in rows[1], rows
             # The loopback peer is never publishable.
             assert rows[1].split()[1] == '0', rows
-            print('PASS:', 'testnet' if testnet else 'mainnet', 'P2P version/verack/getaddr/ping; UDP/TCP DNS; shutdown persistence')
+            print('PASS:', 'testnet' if testnet else 'mainnet', 'P2P version/verack/getaddr/ping; UDP/TCP DNS NS/SOA/NODATA/NXDOMAIN; shutdown persistence', 'NS count=' + str(len(expected_ns)))
 
 
 if __name__ == '__main__':
-    run(False)
-    run(True)
+    # Both active instances have the same canonical NS order and SOA MNAME.
+    run(False, ['--ns', ','.join(NS)], NS)
+    run(True, ['--ns', NS[0].upper() + '.', '--ns', NS[1], '--ns', NS[0]], NS)
+    run(False, ['--ns', 'ns.example.com'], ['ns.example.com'])
+    # A large RRset must be complete over TCP and never partial over UDP.
+    long_ns = ['ns%d.' % i + 'a'*63 + '.' + 'b'*63 + '.example.com' for i in range(6)]
+    run(False, ['--ns', ','.join(long_ns)], long_ns, truncated=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        for bad in ('', ',', NS[0] + ',', '.' + NS[0], 'a..b', 'a b', '-a.example.com', 'a-.example.com',
+                    'a'*64 + '.example.com', ','.join('ns%d.example.com' % i for i in range(9))):
+            result = subprocess.run([str(BIN), '--ns', bad], cwd=tmp, capture_output=True, timeout=3)
+            assert result.returncode == 1 and b'Invalid --ns list' in result.stderr, (bad, result.stderr)
+    print('PASS: invalid NS lists rejected; duplicate/case/trailing-dot normalization; UDP RRset truncation')
