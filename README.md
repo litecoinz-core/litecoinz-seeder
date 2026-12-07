@@ -1,73 +1,86 @@
-LITECOINZ-SEEDER
-================
+# LitecoinZ Seeder
 
-Litecoinz-seeder is a crawler for the LitecoinZ network, which exposes a list
-of reliable nodes via a built-in DNS server.
+The seeder discovers LitecoinZ peers via the P2P protocol and serves verified
+addresses over authoritative DNS (UDP and TCP). It is not a recursive resolver.
 
-Features:
-* regularly revisits known nodes to check their availability
-* bans nodes after enough failures, or bad behaviour
-* accepts nodes down to v0.3.19 to request new IP addresses from,
-  but only reports good post-v0.3.24 nodes.
-* keeps statistics over (exponential) windows of 2 hours, 8 hours,
-  1 day and 1 week, to base decisions on.
-* very low memory (a few tens of megabytes) and cpu requirements.
-* crawlers run in parallel (by default 24 threads simultaneously).
+## Build and regression tests
 
-REQUIREMENTS
-------------
+On Ubuntu/Debian:
 
-$ sudo apt-get install build-essential libboost-all-dev libssl-dev
+```sh
+sudo apt-get install build-essential libboost-dev libssl-dev python3
+make -j"$(nproc)"
+make test
+sudo make install
+```
 
-USAGE
------
+The mainnet bootstrap uses two operator-maintained peers, `51.195.103.81:29333`
+and `145.239.87.173:29333`. No DNS lookup of the seed's own zone is required.
+These are candidates, not unconditional DNS answers. The seeder learns additional
+peers through `getaddr`, checks protocol version, advertised services, height and
+reachability, and publishes only routable addresses on the network's default P2P
+port. A successful handshake is not a cryptographic proof of chain validity.
 
-Assuming you want to run a dns seed on dnsseed.example.com, you will
-need an authorative NS record in example.com's domain record, pointing
-to for example vps.example.com:
+`--seednode HOST[:PORT]` (repeatable) replaces the default bootstrap set. Testnet
+requires an explicit seed list (`--testnet --seednode ...`). Use brackets around
+an IPv6 address with a custom port. Testnet and mainnet databases are separate.
+Tor v2 is obsolete and not supported. Private/loopback seeds can be supplied for
+local crawling, but are never published in DNS.
 
-$ dig -t NS dnsseed.example.com
+## Run
 
-;; ANSWER SECTION
-dnsseed.example.com.   86400    IN      NS     vps.example.com.
+For a local, unprivileged smoke test using the two mainnet bootstrap addresses:
 
-On the system vps.example.com, you can now run litecoinz-seeder:
+```sh
+mkdir -p ~/seeder-state
+cd ~/seeder-state
+/path/to/litecoinz-seeder --host dnsseed.litecoinz.org \
+  --ns ns.example.com --mbox hostmaster.litecoinz.org \
+  --bind 127.0.0.1 --port 5353
+```
 
-./litecoinz-seeder -h dnsseed.example.com -n vps.example.com
+Replace `ns.example.com` with the actual authoritative nameserver hostname for
+production. Its A/AAAA record must point to the server running this seeder, and
+the parent DNS zone must delegate `dnsseed.litecoinz.org` to that hostname using
+an NS record. Set glue records if required. The SOA mailbox uses a dot instead of
+`@`. Do not replace the DNS delegation with a static A record on the seed zone.
 
-If you want the DNS server to report SOA records, please provide an
-e-mail address (with the @ part replaced by .) using -m.
+Check responses using `dig`:
 
-COMPILING
----------
-Compiling will require boost and ssl.  On debian systems, these are provided
-by `libboost-dev` and `libssl-dev` respectively.
+```sh
+dig @127.0.0.1 -p 5353 dnsseed.litecoinz.org A +norecurse
+dig @127.0.0.1 -p 5353 x9.dnsseed.litecoinz.org A +norecurse
+dig @127.0.0.1 -p 5353 x9.dnsseed.litecoinz.org A +norecurse +tcp
+```
 
-$ make
+`x9` requires both NODE_NETWORK (1) and NODE_WITNESS (8), as requested by
+LitecoinZ Core. A correctly functioning seeder can return NOERROR with no
+answers if no peer is currently eligible. It must not fabricate a response.
+Peer service flags are taken from the version handshake, not DNS or gossip.
 
-This will produce the `litecoinz-seeder` binary.
+For production, bind to the server's specific public IP (e.g. `51.195.103.81`),
+not a wildcard if another service such as systemd-resolved listens on loopback.
+Allow inbound UDP/TCP 53, and outbound TCP to the P2P port. Both seed nodes must
+actually accept P2P connections on TCP 29333. The default crawler pool is eight
+threads (`--threads`); four threads per DNS transport (`--dnsthreads`).
 
-Note: on Raspberry Pi 4 compile using:
+The supplied systemd unit in `contrib/init/` runs as a dedicated unprivileged
+`litecoinz-seeder` system account (create it before use), uses only
+CAP_NET_BIND_SERVICE, and stores state in `/var/lib/litecoinz-seeder`. Copy
+`litecoinz-seeder.default` to `/etc/default/litecoinz-seeder` and edit the
+nameserver, host, mailbox and bind IP before enabling the unit. Do not disable
+systemd-resolved merely to run the seeder.
 
-$ make LDFLAGS="-latomic"
+## Diagnostics and state
 
-RUNNING AS NON-ROOT
--------------------
+The working directory contains `dnsseed.dat`, `dnsseed.dump`, `dnsstats.log`
+(or their testnet equivalents). State is saved every minute and on SIGINT/SIGTERM.
+Older peer records are read, but must be revalidated before DNS publication.
+Back up the database before upgrading; old binaries do not understand the new
+record format. Corrupt databases are preserved and startup fails explicitly.
 
-Typically, you'll need root privileges to listen to port 53 (name service).
-
-One solution is using an iptables rule (Linux only) to redirect it to
-a non-privileged port:
-
-$ iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-port 5353
-
-If properly configured, this will allow you to run litecoinz-seeder in userspace, using
-the -p 5353 option.
-
-Alternatively, you can use the CAP_NET_BIND_SERVICE capability on Linux kernel
-versions greater than 2.6.24.
-
-$ setcap 'cap_net_bind_service=+ep' /path/to/litecoinz-seeder
-
-`setcap` usually comes pre-installed on most modern distributions, but is
-available in the `libcap2-bin` package on debian and libcap2 on RedHat.
+`BOOTSTRAP`, `PEER` and `STATS` log lines report startup candidates, handshakes,
+versions, height, services, address responses and DNS eligibility. An empty `x9`
+count indicates that no peer yet meets the required criteria. `--wipeban` and
+`--wipeignore` clear their respective lists at startup. Ordinary connection
+failures are retried; protocol abuse can still lead to a temporary ban.

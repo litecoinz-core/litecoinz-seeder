@@ -2,6 +2,7 @@
 #define _DNS_H_ 1
 
 #include <stdint.h>
+#include <atomic>
 
 struct addr_t {
     int v;
@@ -18,11 +19,13 @@ struct dns_opt_t {
   const char *host;
   const char *ns;
   const char *mbox;
+  const char *bindAddress;
+  // Return -1 for an unknown name, otherwise the number of eligible addresses.
   int (*cb)(void *opt, char *requested_hostname, addr_t *addr, int max, int ipv4, int ipv6);
-  // stats
-  uint64_t nRequests;
+  std::atomic<uint64_t> nRequests{0};
 };
 
-int dnsserver(dns_opt_t *opt);
+// Bind both transports synchronously; return false on startup failure.
+bool dns_start(dns_opt_t *opt, int workers);
 
 #endif

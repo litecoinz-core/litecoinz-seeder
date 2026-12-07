@@ -9,15 +9,23 @@ litecoinz-seeder: dns.o bitcoin.o netbase.o protocol.o db.o main.o util.o
 
 .PHONY: clean
 clean:
-	rm -f *o litecoinz-seeder
+	rm -f *o litecoinz-seeder tests/test_db
 
 PREFIX = /usr/local
 
 .PHONY: install
-install:
+install: litecoinz-seeder
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
-	cp dnsseed $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 litecoinz-seeder $(DESTDIR)$(PREFIX)/bin
 
 .PHONY: uninstall
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/dnsseed
+	rm -f $(DESTDIR)$(PREFIX)/bin/litecoinz-seeder
+
+.PHONY: test
+test: litecoinz-seeder tests/test_db
+	./tests/test_db
+	python3 tests/test_integration.py
+
+tests/test_db: tests/test_db.cpp main.cpp dns.o bitcoin.o netbase.o protocol.o db.o util.o
+	$(CXX) -std=c++11 -pthread $(CXXFLAGS) -o $@ $< dns.o bitcoin.o netbase.o protocol.o db.o util.o -lcrypto

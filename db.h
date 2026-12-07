@@ -1,3 +1,4 @@
+#pragma once
 #include <stdint.h>
 #include <math.h>
 
@@ -5,18 +6,20 @@
 #include <map>
 #include <vector>
 #include <deque>
+#include <stdexcept>
+#include <algorithm>
 
 #include "netbase.h"
 #include "protocol.h"
 #include "util.h"
 
-#define MIN_RETRY 1000
+#define MIN_RETRY 300
 
-#define REQUIRE_VERSION 170001
+#define REQUIRE_VERSION 170002
 
 static inline int GetRequireHeight(const bool testnet = fTestNet)
 {
-    return testnet ? 600 : 400000;
+    return testnet ? 4959 : 603615;
 }
 
 std::string static inline ToString(const CService &ip) {
@@ -69,6 +72,8 @@ private:
   int64 lastTry;
   int64 ourLastTry;
   int64 ourLastSuccess;
+  int64 ourLastGetAddr;
+  bool lastGood;
   int64 ignoreTill;
   CAddrStat stat2H;
   CAddrStat stat8H;
@@ -81,7 +86,7 @@ private:
   int success;
   std::string clientSubVersion;
 public:
-  CAddrInfo() : services(0), lastTry(0), ourLastTry(0), ourLastSuccess(0), ignoreTill(0), clientVersion(0), blocks(0), total(0), success(0) {}
+  CAddrInfo() : services(0), lastTry(0), ourLastTry(0), ourLastSuccess(0), ourLastGetAddr(0), lastGood(false), ignoreTill(0), clientVersion(0), blocks(0), total(0), success(0) {}
 
   CAddrReport GetReport() const {
     CAddrReport ret;
@@ -102,28 +107,22 @@ public:
 
   bool IsGood() const {
     if (ip.GetPort() != GetDefaultPort()) return false;
-    if (!(services & NODE_NETWORK)) return false;
-    if (!ip.IsRoutable()) return false;
-    if (clientVersion && clientVersion < REQUIRE_VERSION) return false;
-    if (blocks && blocks < GetRequireHeight()) return false;
+    if (!lastGood || !ourLastSuccess || time(NULL) - ourLastSuccess > 900) return false;
+    if (!(services & (NODE_NETWORK | NODE_NETWORK_LIMITED))) return false;
+    if (ip.GetNetwork() != NET_IPV4 && ip.GetNetwork() != NET_IPV6) return false;
+    if (clientVersion < REQUIRE_VERSION) return false;
+    if (blocks < GetRequireHeight()) return false;
 
+    if (total > 0 && success == total) return true;
     if (total <= 3 && success * 2 >= total) return true;
 
-    if (stat2H.reliability > 0.85 && stat2H.count > 2) return true;
-    if (stat8H.reliability > 0.70 && stat8H.count > 4) return true;
-    if (stat1D.reliability > 0.55 && stat1D.count > 8) return true;
-    if (stat1W.reliability > 0.45 && stat1W.count > 16) return true;
-    if (stat1M.reliability > 0.35 && stat1M.count > 32) return true;
+    if (stat2H.reliability > 0.85 * stat2H.weight && stat2H.count > 2) return true;
+    if (stat8H.reliability > 0.70 * stat8H.weight && stat8H.count > 4) return true;
+    if (stat1D.reliability > 0.55 * stat1D.weight && stat1D.count > 8) return true;
+    if (stat1W.reliability > 0.45 * stat1W.weight && stat1W.count > 16) return true;
+    if (stat1M.reliability > 0.35 * stat1M.weight && stat1M.count > 32) return true;
 
     return false;
-  }
-  int GetBanTime() const {
-    if (IsGood()) return 0;
-    if (clientVersion && clientVersion < 31900) { return 604800; }
-    if (stat1M.reliability - stat1M.weight + 1.0 < 0.15 && stat1M.count > 32) { return 30*86400; }
-    if (stat1W.reliability - stat1W.weight + 1.0 < 0.10 && stat1W.count > 16) { return 7*86400; }
-    if (stat1D.reliability - stat1D.weight + 1.0 < 0.05 && stat1D.count > 8) { return 1*86400; }
-    return 0;
   }
   int GetIgnoreTime() const {
     if (IsGood()) return 0;
@@ -139,8 +138,9 @@ public:
   friend class CAddrDb;
 
   IMPLEMENT_SERIALIZE (
-    unsigned char version = 4;
+    unsigned char version = 5;
     READWRITE(version);
+    if (version > 5) throw std::ios_base::failure("unsupported peer record version");
     READWRITE(ip);
     READWRITE(services);
     READWRITE(lastTry);
@@ -167,6 +167,10 @@ public:
           READWRITE(blocks);
       if (version >= 4)
           READWRITE(ourLastSuccess);
+      if (version >= 5) {
+          READWRITE(ourLastGetAddr);
+          READWRITE(lastGood);
+      }
     }
   )
 };
@@ -189,6 +193,9 @@ struct CServiceResult {
     int nClientV;
     std::string strClientV;
     int64 ourLastSuccess;
+    int64 ourLastGetAddr;
+    uint64_t services;
+    bool gotAddr;
 };
 
 //             seen nodes
@@ -209,19 +216,20 @@ private:
   std::set<int> unkId; // set of nodes not yet tried (b)
   std::set<int> goodId; // set of good nodes  (d, good e)
   int nDirty;
+  std::set<int> activeId;
 
 protected:
   // internal routines that assume proper locks are acquired
   void Add_(const CAddress &addr, bool force);   // add an address
   bool Get_(CServiceResult &ip, int& wait);      // get an IP to test (must call Good_, Bad_, or Skipped_ on result afterwards)
-  bool GetMany_(std::vector<CServiceResult> &ips, int max, int& wait);
-  void Good_(const CService &ip, int clientV, std::string clientSV, int blocks); // mark an IP as good (must have been returned by Get_)
+  void Good_(const CService &ip, int clientV, std::string clientSV, int blocks, uint64_t services, bool gotAddr); // mark an IP as good (must have been returned by Get_)
   void Bad_(const CService &ip, int ban);  // mark an IP as bad (and optionally ban it) (must have been returned by Get_)
   void Skipped_(const CService &ip);       // mark an IP as skipped (must have been returned by Get_)
   int Lookup_(const CService &ip);         // look up id of an IP
   void GetIPs_(std::set<CNetAddr>& ips, uint64_t requestedFlags, int max, const bool *nets); // get a random set of IPs (shared lock only)
 
 public:
+  CAddrDb() : nId(0), nDirty(0) {}
   std::map<CService, time_t> banned; // nodes that are banned, with their unban time (a)
 
   void GetStats(CAddrDbStats &stats) {
@@ -229,14 +237,15 @@ public:
       stats.nBanned = banned.size();
       stats.nAvail = idToInfo.size();
       stats.nTracked = ourId.size();
-      stats.nGood = goodId.size();
+      stats.nGood = 0;
+      for (int id : goodId) if (idToInfo.at(id).IsGood()) ++stats.nGood;
       stats.nNew = unkId.size();
-      stats.nAge = time(NULL) - idToInfo[ourId[0]].ourLastTry;
+      stats.nAge = ourId.empty() ? 0 : time(NULL) - idToInfo.at(ourId.front()).ourLastTry;
     }
   }
 
   void ResetIgnores() {
-      for (std::map<int, CAddrInfo>::iterator it = idToInfo.begin(); it != idToInfo.end(); it++) {
+      CRITICAL_BLOCK(cs) for (std::map<int, CAddrInfo>::iterator it = idToInfo.begin(); it != idToInfo.end(); it++) {
            (*it).second.ignoreTill = 0;
       }
   }
@@ -244,11 +253,8 @@ public:
   std::vector<CAddrReport> GetAll() {
     std::vector<CAddrReport> ret;
     SHARED_CRITICAL_BLOCK(cs) {
-      for (std::deque<int>::const_iterator it = ourId.begin(); it != ourId.end(); it++) {
-        const CAddrInfo &info = idToInfo[*it];
-        if (info.success > 0) {
-          ret.push_back(info.GetReport());
-        }
+      for (const auto& entry : idToInfo) {
+        ret.push_back(entry.second.GetReport());
       }
     }
     return ret;
@@ -265,34 +271,33 @@ public:
   IMPLEMENT_SERIALIZE (({
     int nVersion = 0;
     READWRITE(nVersion);
+    if (nVersion != 0) throw std::ios_base::failure("unsupported database version");
     SHARED_CRITICAL_BLOCK(cs) {
       if (fWrite) {
         CAddrDb *db = const_cast<CAddrDb*>(this);
-        int n = ourId.size() + unkId.size();
+        int n = idToInfo.size();
         READWRITE(n);
-        for (std::deque<int>::const_iterator it = ourId.begin(); it != ourId.end(); it++) {
-          std::map<int, CAddrInfo>::iterator ci = db->idToInfo.find(*it);
-          READWRITE((*ci).second);
-        }
-        for (std::set<int>::const_iterator it = unkId.begin(); it != unkId.end(); it++) {
-          std::map<int, CAddrInfo>::iterator ci = db->idToInfo.find(*it);
-          READWRITE((*ci).second);
+        for (auto& entry : db->idToInfo) {
+          READWRITE(entry.second);
         }
       } else {
         CAddrDb *db = const_cast<CAddrDb*>(this);
         db->nId = 0;
         int n;
         READWRITE(n);
+        if (n < 0 || n > 100000) throw std::ios_base::failure("invalid database count");
         for (int i=0; i<n; i++) {
           CAddrInfo info;
           READWRITE(info);
-          if (!info.GetBanTime()) {
+          if (!db->ipToId.count(info.ip)) {
             int id = db->nId++;
             db->idToInfo[id] = info;
             db->ipToId[info.ip] = id;
             if (info.ourLastTry) {
-              db->ourId.push_back(id);
-              if (info.IsGood()) db->goodId.insert(id);
+              // Require a fresh handshake after restart, retaining retry history.
+              db->idToInfo[id].lastGood = false;
+              if (info.ignoreTill > time(NULL)) db->ourId.push_back(id);
+              else db->unkId.insert(id);
             } else {
               db->unkId.insert(id);
             }
@@ -313,9 +318,9 @@ public:
       for (int i=0; i<vAddr.size(); i++)
         Add_(vAddr[i], fForce);
   }
-  void Good(const CService &addr, int clientVersion, std::string clientSubVersion, int blocks) {
+  void Good(const CService &addr, int clientVersion, std::string clientSubVersion, int blocks, uint64_t services, bool gotAddr = false) {
     CRITICAL_BLOCK(cs)
-      Good_(addr, clientVersion, clientSubVersion, blocks);
+      Good_(addr, clientVersion, clientSubVersion, blocks, services, gotAddr);
   }
   void Skipped(const CService &addr) {
     CRITICAL_BLOCK(cs)
@@ -328,6 +333,7 @@ public:
   bool Get(CServiceResult &ip, int& wait) {
     CRITICAL_BLOCK(cs)
       return Get_(ip, wait);
+    return false;
   }
   void GetMany(std::vector<CServiceResult> &ips, int max, int& wait) {
     CRITICAL_BLOCK(cs) {
@@ -344,7 +350,7 @@ public:
     CRITICAL_BLOCK(cs) {
       for (int i=0; i<ips.size(); i++) {
         if (ips[i].fGood) {
-          Good_(ips[i].service, ips[i].nClientV, ips[i].strClientV, ips[i].nHeight);
+          Good_(ips[i].service, ips[i].nClientV, ips[i].strClientV, ips[i].nHeight, ips[i].services, ips[i].gotAddr);
         } else {
           Bad_(ips[i].service, ips[i].nBanTime);
         }

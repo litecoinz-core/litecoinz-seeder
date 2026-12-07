@@ -8,6 +8,11 @@
 #include <stdlib.h>
 #include <getopt.h>
 #include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#include <stdexcept>
+#include "fixedseeds.h"
 
 #include "bitcoin.h"
 #include "db.h"
@@ -28,11 +33,13 @@ public:
   const char *ns;
   const char *host;
   const char *tor;
+  const char *bindAddress = "::";
+  std::vector<std::string> seedNodes;
   const char *ipv4_proxy;
   const char *ipv6_proxy;
   std::set<uint64_t> filter_whitelist;
 
-  CDnsSeedOpts() : nThreads(96), nDnsThreads(4), nPort(53), mbox(NULL), ns(NULL), host(NULL), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL) {}
+  CDnsSeedOpts() : nThreads(8), nDnsThreads(4), nPort(53), mbox(NULL), ns(NULL), host(NULL), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL) {}
 
   void ParseCommandLine(int argc, char **argv) {
     static const char *help = "litecoinz-seeder\n"
@@ -42,10 +49,12 @@ public:
                               "-h <host>       Hostname of the DNS seed\n"
                               "-n <ns>         Hostname of the nameserver\n"
                               "-m <mbox>       E-Mail address reported in SOA records\n"
-                              "-t <threads>    Number of crawlers to run in parallel (default 96)\n"
+                              "-t <threads>    Number of crawlers to run in parallel (default 8)\n"
                               "-d <threads>    Number of DNS server threads (default 4)\n"
-                              "-p <port>       UDP port to listen on (default 53)\n"
-                              "-o <ip:port>    Tor proxy IP/Port\n"
+                              "-p <port>       UDP/TCP port to listen on (default 53)\n"
+                              "-b, --bind <ip> Numeric DNS listen address (default ::, dual stack)\n"
+                              "--seednode <host[:port]>  Override built-in bootstrap peers (repeatable)\n"
+                              "-o <ip:port>    Obsolete Tor v2 option (unsupported)\n"
                               "-i <ip:port>    IPV4 SOCKS5 proxy IP/Port\n"
                               "-k <ip:port>    IPV6 SOCKS5 proxy IP/Port\n"
                               "-w f1,f2,...    Allow these flag combinations as filters\n"
@@ -57,25 +66,27 @@ public:
     bool showHelp = false;
 
     while(1) {
-      static struct option long_options[] = {
+      struct option long_options[] = {
         {"host", required_argument, 0, 'h'},
         {"ns",   required_argument, 0, 'n'},
         {"mbox", required_argument, 0, 'm'},
         {"threads", required_argument, 0, 't'},
         {"dnsthreads", required_argument, 0, 'd'},
         {"port", required_argument, 0, 'p'},
+        {"bind", required_argument, 0, 'b'},
+        {"seednode", required_argument, 0, 's'},
         {"onion", required_argument, 0, 'o'},
         {"proxyipv4", required_argument, 0, 'i'},
         {"proxyipv6", required_argument, 0, 'k'},
         {"filter", required_argument, 0, 'w'},
         {"testnet", no_argument, &fUseTestNet, 1},
         {"wipeban", no_argument, &fWipeBan, 1},
-        {"wipeignore", no_argument, &fWipeBan, 1},
+        {"wipeignore", no_argument, &fWipeIgnore, 1},
         {"help", no_argument, 0, '?'},
         {0, 0, 0, 0}
       };
       int option_index = 0;
-      int c = getopt_long(argc, argv, "h:n:m:t:p:d:o:i:k:w:?", long_options, &option_index);
+      int c = getopt_long(argc, argv, "h:n:m:t:p:d:o:i:k:w:b:s:?", long_options, &option_index);
       if (c == -1) break;
       switch (c) {
         case 'h': {
@@ -110,6 +121,9 @@ public:
           if (p > 0 && p < 65536) nPort = p;
           break;
         }
+
+        case 'b': bindAddress = optarg; break;
+        case 's': seedNodes.emplace_back(optarg); break;
 
         case 'o': {
           tor = optarg;
@@ -158,7 +172,10 @@ public:
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_COMPACT_FILTERS); // x448
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_BLOOM); // x40c
     }
-    if (host != NULL && ns == NULL) showHelp = true;
+    if (optind != argc || (host && !ns)) {
+      fprintf(stderr, "Invalid command line (DNS requires -h, -n and -m).\n");
+      exit(1);
+    }
     if (showHelp) {
       fprintf(stderr, help, argv[0]);
       exit(0);
@@ -170,159 +187,74 @@ public:
 
 CAddrDb db;
 
+static std::atomic<uint64_t> attempts(0), handshakes(0), addrResponses(0), discovered(0);
+
 extern "C" void* ThreadCrawler(void* data) {
-  int *nThreads=(int*)data;
-  do {
-    std::vector<CServiceResult> ips;
+  int *nThreads = (int*)data;
+  for (;;) {
+    CServiceResult res = {};
     int wait = 5;
-    db.GetMany(ips, 16, wait);
-    int64 now = time(NULL);
-    if (ips.empty()) {
-      wait *= 1000;
-      wait += rand() % (500 * *nThreads);
-      Sleep(wait);
+    if (!db.Get(res, wait)) {
+      Sleep(wait * 1000 + rand() % (50 * *nThreads));
       continue;
     }
-    vector<CAddress> addr;
-    for (int i=0; i<ips.size(); i++) {
-      CServiceResult &res = ips[i];
-      res.nBanTime = 0;
-      res.nClientV = 0;
-      res.nHeight = 0;
-      res.strClientV = "";
-      bool getaddr = res.ourLastSuccess + 86400 < now;
-      res.fGood = TestNode(res.service,res.nBanTime,res.nClientV,res.strClientV,res.nHeight,getaddr ? &addr : NULL);
+    vector<CAddress> addresses;
+    bool getaddr = res.ourLastGetAddr + 86400 < time(NULL);
+    res.fGood = TestNode(res.service, res.nBanTime, res.nClientV, res.strClientV,
+                         res.nHeight, res.services, res.gotAddr, getaddr ? &addresses : NULL);
+    ++attempts;
+    if (!res.ourLastSuccess || res.gotAddr || !res.fGood) {
+      printf("PEER address=%s handshake=%d version=%d height=%d services=0x%" PRIx64 " getaddr=%d addr_response=%d discovered=%zu ban=%d\n",
+             res.service.ToString().c_str(), res.fGood, res.nClientV, res.nHeight, res.services, getaddr, res.gotAddr, addresses.size(), res.nBanTime);
     }
-    db.ResultMany(ips);
-    db.Add(addr);
-  } while(1);
+    if (res.fGood) {
+      ++handshakes;
+      if (res.gotAddr) ++addrResponses;
+      discovered += addresses.size();
+      db.Good(res.service, res.nClientV, res.strClientV, res.nHeight, res.services, res.gotAddr);
+      db.Add(addresses);
+    } else {
+      db.Bad(res.service, res.nBanTime);
+    }
+  }
   return nullptr;
 }
 
-extern "C" int GetIPList(void *thread, char *requestedHostname, addr_t *addr, int max, int ipv4, int ipv6);
+static CDnsSeedOpts* options;
+static dns_opt_t dnsOptions;
+static std::atomic<uint64_t> dbQueries(0);
 
-class CDnsThread {
-public:
-  struct FlagSpecificData {
-      int nIPv4, nIPv6;
-      std::vector<addr_t> cache;
-      time_t cacheTime;
-      unsigned int cacheHits;
-      FlagSpecificData() : nIPv4(0), nIPv6(0), cacheTime(0), cacheHits(0) {}
-  };
-
-  dns_opt_t dns_opt; // must be first
-  const int id;
-  std::map<uint64_t, FlagSpecificData> perflag;
-  std::atomic<uint64_t> dbQueries;
-  std::set<uint64_t> filterWhitelist;
-
-  void cacheHit(uint64_t requestedFlags, bool force = false) {
-    static bool nets[NET_MAX] = {};
-    if (!nets[NET_IPV4]) {
-        nets[NET_IPV4] = true;
-        nets[NET_IPV6] = true;
-    }
-    time_t now = time(NULL);
-    FlagSpecificData& thisflag = perflag[requestedFlags];
-    thisflag.cacheHits++;
-    if (force || thisflag.cacheHits * 400 > (thisflag.cache.size()*thisflag.cache.size()) || (thisflag.cacheHits*thisflag.cacheHits * 20 > thisflag.cache.size() && (now - thisflag.cacheTime > 5))) {
-      set<CNetAddr> ips;
-      db.GetIPs(ips, requestedFlags, 1000, nets);
-      dbQueries++;
-      thisflag.cache.clear();
-      thisflag.nIPv4 = 0;
-      thisflag.nIPv6 = 0;
-      thisflag.cache.reserve(ips.size());
-      for (set<CNetAddr>::iterator it = ips.begin(); it != ips.end(); it++) {
-        struct in_addr addr;
-        struct in6_addr addr6;
-        if ((*it).GetInAddr(&addr)) {
-          addr_t a;
-          a.v = 4;
-          memcpy(&a.data.v4, &addr, 4);
-          thisflag.cache.push_back(a);
-          thisflag.nIPv4++;
-        } else if ((*it).GetIn6Addr(&addr6)) {
-          addr_t a;
-          a.v = 6;
-          memcpy(&a.data.v6, &addr6, 16);
-          thisflag.cache.push_back(a);
-          thisflag.nIPv6++;
-        }
-      }
-      thisflag.cacheHits = 0;
-      thisflag.cacheTime = now;
+// Query the live database rather than returning stale cached peers.
+extern "C" int GetIPList(void*, char *hostname, addr_t* addr, int max, int ipv4, int ipv6) {
+  uint64_t flags = 0;
+  if (strcasecmp(hostname, options->host) != 0) {
+    if ((hostname[0] != 'x' && hostname[0] != 'X') || hostname[1] == '0') return -1;
+    const char* dot = strchr(hostname, '.');
+    if (!dot || dot == hostname + 1 || dot > hostname + 17 || strcasecmp(dot + 1, options->host)) return -1;
+    for (const char* p = hostname + 1; p < dot; ++p) if (!isxdigit((unsigned char)*p)) return -1;
+    flags = strtoull(hostname + 1, nullptr, 16);
+    if (!options->filter_whitelist.count(flags)) return -1;
+  }
+  if (!ipv4 && !ipv6) return 0;
+  bool nets[NET_MAX] = {};
+  nets[NET_IPV4] = ipv4;
+  nets[NET_IPV6] = ipv6;
+  set<CNetAddr> ips;
+  db.GetIPs(ips, flags, max, nets);
+  ++dbQueries;
+  int count = 0;
+  for (const auto& ip : ips) {
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (ipv4 && ip.GetInAddr(&a4)) {
+      addr[count].v = 4;
+      memcpy(addr[count++].data.v4, &a4, 4);
+    } else if (ipv6 && ip.GetIn6Addr(&a6)) {
+      addr[count].v = 6;
+      memcpy(addr[count++].data.v6, &a6, 16);
     }
   }
-
-  CDnsThread(CDnsSeedOpts* opts, int idIn) : id(idIn) {
-    dns_opt.host = opts->host;
-    dns_opt.ns = opts->ns;
-    dns_opt.mbox = opts->mbox;
-    dns_opt.datattl = 3600;
-    dns_opt.nsttl = 40000;
-    dns_opt.cb = GetIPList;
-    dns_opt.port = opts->nPort;
-    dns_opt.nRequests = 0;
-    dbQueries = 0;
-    perflag.clear();
-    filterWhitelist = opts->filter_whitelist;
-  }
-
-  void run() {
-    dnsserver(&dns_opt);
-  }
-};
-
-extern "C" int GetIPList(void *data, char *requestedHostname, addr_t* addr, int max, int ipv4, int ipv6) {
-  CDnsThread *thread = (CDnsThread*)data;
-
-  uint64_t requestedFlags = 0;
-  int hostlen = strlen(requestedHostname);
-  if (hostlen > 1 && requestedHostname[0] == 'x' && requestedHostname[1] != '0') {
-    char *pEnd;
-    uint64_t flags = (uint64_t)strtoull(requestedHostname+1, &pEnd, 16);
-    if (*pEnd == '.' && pEnd <= requestedHostname+17 && std::find(thread->filterWhitelist.begin(), thread->filterWhitelist.end(), flags) != thread->filterWhitelist.end())
-      requestedFlags = flags;
-    else
-      return 0;
-  }
-  else if (strcasecmp(requestedHostname, thread->dns_opt.host))
-    return 0;
-  thread->cacheHit(requestedFlags);
-  auto& thisflag = thread->perflag[requestedFlags];
-  unsigned int size = thisflag.cache.size();
-  unsigned int maxmax = (ipv4 ? thisflag.nIPv4 : 0) + (ipv6 ? thisflag.nIPv6 : 0);
-  if (max > size)
-    max = size;
-  if (max > maxmax)
-    max = maxmax;
-  int i=0;
-  while (i<max) {
-    int j = i + (rand() % (size - i));
-    do {
-        bool ok = (ipv4 && thisflag.cache[j].v == 4) ||
-                  (ipv6 && thisflag.cache[j].v == 6);
-        if (ok) break;
-        j++;
-        if (j==size)
-            j=i;
-    } while(1);
-    addr[i] = thisflag.cache[j];
-    thisflag.cache[j] = thisflag.cache[i];
-    thisflag.cache[i] = addr[i];
-    i++;
-  }
-  return max;
-}
-
-vector<CDnsThread*> dnsThread;
-
-extern "C" void* ThreadDNS(void* arg) {
-  CDnsThread *thread = (CDnsThread*)arg;
-  thread->run();
-  return nullptr;
+  return count;
 }
 
 int StatCompare(const CAddrReport& a, const CAddrReport& b) {
@@ -337,116 +269,111 @@ int StatCompare(const CAddrReport& a, const CAddrReport& b) {
   }
 }
 
-bool isDumpDbRunning = false;
+static const char* dbFile() { return fTestNet ? "dnsseed-testnet.dat" : "dnsseed.dat"; }
+static const char* dumpFile() { return fTestNet ? "dnsseed-testnet.dump" : "dnsseed.dump"; }
+static const char* statsFile() { return fTestNet ? "dnsstats-testnet.log" : "dnsstats.log"; }
 
-extern "C" void DumpDb() {
-  if (isDumpDbRunning == true) {
-    while (isDumpDbRunning) {
-        sleep (1); // Wait for the dump to complete
-    }
-    return;
-  }
-  isDumpDbRunning = true;
+static bool DumpDb() {
   vector<CAddrReport> v = db.GetAll();
   sort(v.begin(), v.end(), StatCompare);
-  FILE *f = fopen("dnsseed.dat.new","w+");
-  if (f) {
+  string temp = string(dbFile()) + ".new";
+  try {
+    FILE *f = fopen(temp.c_str(), "wb");
+    if (!f) throw std::runtime_error(strerror(errno));
     {
       CAutoFile cf(f);
       cf << db;
+      if (fflush(f) != 0 || fsync(fileno(f)) != 0) throw std::runtime_error(strerror(errno));
     }
-    rename("dnsseed.dat.new", "dnsseed.dat");
+    if (rename(temp.c_str(), dbFile()) != 0) throw std::runtime_error(strerror(errno));
+  } catch (const std::exception& e) {
+    fprintf(stderr, "Cannot save %s: %s\n", dbFile(), e.what());
+    return false;
   }
-  FILE *d = fopen("dnsseed.dump", "w");
+  FILE *d = fopen(dumpFile(), "w");
+  if (!d) { perror(dumpFile()); return false; }
   fprintf(d, "# address                                        good  lastSuccess    %%(2h)   %%(8h)   %%(1d)   %%(7d)  %%(30d)  blocks      svcs  version\n");
-  double stat[5]={0,0,0,0,0};
-  for (vector<CAddrReport>::const_iterator it = v.begin(); it < v.end(); it++) {
-    CAddrReport rep = *it;
-    fprintf(d, "%-47s  %4d  %11" PRId64 "  %6.2f%% %6.2f%% %6.2f%% %6.2f%% %6.2f%%  %6i  %08" PRIx64 "  %5i \"%s\"\n", rep.ip.ToString().c_str(), (int)rep.fGood, rep.lastSuccess, 100.0*rep.uptime[0], 100.0*rep.uptime[1], 100.0*rep.uptime[2], 100.0*rep.uptime[3], 100.0*rep.uptime[4], rep.blocks, rep.services, rep.clientVersion, rep.clientSubVersion.c_str());
-    stat[0] += rep.uptime[0];
-    stat[1] += rep.uptime[1];
-    stat[2] += rep.uptime[2];
-    stat[3] += rep.uptime[3];
-    stat[4] += rep.uptime[4];
+  double stat[5] = {};
+  for (const auto& rep : v) {
+    string sub = rep.clientSubVersion;
+    for (char& ch : sub) if ((unsigned char)ch < 32 || (unsigned char)ch >= 127 || ch == '"') ch = '?';
+    fprintf(d, "%-47s  %4d  %11" PRId64 "  %6.2f%% %6.2f%% %6.2f%% %6.2f%% %6.2f%%  %6i  %08" PRIx64 "  %5i \"%s\"\n", rep.ip.ToString().c_str(), (int)rep.fGood, rep.lastSuccess, 100.0*rep.uptime[0], 100.0*rep.uptime[1], 100.0*rep.uptime[2], 100.0*rep.uptime[3], 100.0*rep.uptime[4], rep.blocks, rep.services, rep.clientVersion, sub.c_str());
+    for (int i=0; i<5; ++i) stat[i] += rep.uptime[i];
   }
-  fclose(d);
-  FILE *ff = fopen("dnsstats.log", "a");
-  fprintf(ff, "%llu %g %g %g %g %g\n", (unsigned long long)(time(NULL)), stat[0], stat[1], stat[2], stat[3], stat[4]);
-  fclose(ff);
-  isDumpDbRunning = false;
+  if (fclose(d) != 0) { perror(dumpFile()); return false; }
+  FILE *ff = fopen(statsFile(), "a");
+  if (!ff) { perror(statsFile()); return false; }
+  fprintf(ff, "%llu %g %g %g %g %g\n", (unsigned long long)time(NULL), stat[0], stat[1], stat[2], stat[3], stat[4]);
+  return fclose(ff) == 0;
 }
 
-extern "C" void SIGINTHandler(int signum) {
-  DumpDb();
-  exit(0);
+static void PrintStats() {
+  CAddrDbStats stats;
+  db.GetStats(stats);
+  bool nets[NET_MAX] = {};
+  nets[NET_IPV4] = nets[NET_IPV6] = true;
+  set<CNetAddr> x9;
+  db.GetIPs(x9, NODE_NETWORK | NODE_WITNESS, 100000, nets);
+  printf("STATS good=%d x9=%zu known=%d tracked=%d new=%d active=%d banned=%d attempts=%" PRIu64 " handshakes=%" PRIu64 " addr_responses=%" PRIu64 " discovered=%" PRIu64 " dns_requests=%" PRIu64 " db_queries=%" PRIu64 "\n",
+         stats.nGood, x9.size(), stats.nAvail, stats.nTracked, stats.nNew,
+         stats.nAvail - stats.nTracked - stats.nNew, stats.nBanned,
+         attempts.load(), handshakes.load(), addrResponses.load(), discovered.load(),
+         dnsOptions.nRequests.load(), dbQueries.load());
 }
 
-extern "C" void* ThreadDumper(void*) {
-  int count = 0;
-  do {
-    Sleep(100000 << count); // First 100s, than 200s, 400s, 800s, 1600s, and then 3200s forever
-    if (count < 5)
-        count++;
-    {
-      DumpDb();
+static void Bootstrap(const CDnsSeedOpts& opts) {
+  unsigned int configured = 0, fixed = 0;
+  for (const string& seed : opts.seedNodes) {
+    vector<CService> ips;
+    if (!Lookup(seed.c_str(), ips, GetDefaultPort(), true, 32)) {
+      fprintf(stderr, "Cannot resolve bootstrap peer: %s\n", seed.c_str());
+      continue;
     }
-  } while(1);
-  return nullptr;
-}
-
-extern "C" void* ThreadStats(void*) {
-  bool first = true;
-  do {
-    char c[256];
-    time_t tim = time(NULL);
-    struct tm *tmp = localtime(&tim);
-    strftime(c, 256, "[%y-%m-%d %H:%M:%S]", tmp);
-    CAddrDbStats stats;
-    db.GetStats(stats);
-    if (first)
-    {
-      first = false;
-      printf("\n\n\n\x1b[3A");
+    for (const auto& ip : ips) {
+      if (!ip.IsValid() || ip.IsTor() || ip.IsI2P() || ip.IsMulticast() || !ip.GetPort()) continue;
+      // Explicit peers may be local or use a custom port, but DNS never publishes them unless public and on the default port.
+      db.Add(CAddress(ip, 0), true);
+      ++configured;
     }
-    else
-      printf("\x1b[2K\x1b[u");
-    printf("\x1b[s");
-    uint64_t requests = 0;
-    uint64_t queries = 0;
-    for (unsigned int i=0; i<dnsThread.size(); i++) {
-      requests += dnsThread[i]->dns_opt.nRequests;
-      queries += dnsThread[i]->dbQueries;
-    }
-    printf("%s %i/%i available (%i tried in %is, %i new, %i active), %i banned; %llu DNS requests, %llu db queries", c, stats.nGood, stats.nAvail, stats.nTracked, stats.nAge, stats.nNew, stats.nAvail - stats.nTracked - stats.nNew, stats.nBanned, (unsigned long long)requests, (unsigned long long)queries);
-    Sleep(1000);
-  } while(1);
-  return nullptr;
-}
-
-static const string *seeds = mainnet_seeds;
-
-extern "C" void* ThreadSeeder(void*) {
-  if (!fTestNet){
-    db.Add(CService("kjy2eqzk4zwi5zd3.onion", mainnet_port), true);
   }
-  do {
-    for (int i=0; seeds[i] != ""; i++) {
-      vector<CNetAddr> ips;
-      LookupHost(seeds[i].c_str(), ips);
-      for (vector<CNetAddr>::iterator it = ips.begin(); it != ips.end(); it++) {
-        db.Add(CService(*it, GetDefaultPort()), true);
-      }
+  const char* const* seeds = fTestNet ? fixed_test : fixed_main;
+  for (size_t i = 0; opts.seedNodes.empty() && seeds[i]; ++i) {
+    CService ip;
+    if (LookupNumeric(seeds[i], ip, GetDefaultPort())) {
+      db.Add(CAddress(ip, 0), true);
+      ++fixed;
     }
+  }
+  printf("BOOTSTRAP network=%s configured_candidates=%u fixed_candidates=%u\n", fTestNet ? "testnet" : "mainnet", configured, fixed);
+}
+
+extern "C" void* ThreadSeeder(void* data) {
+  const CDnsSeedOpts& opts = *static_cast<CDnsSeedOpts*>(data);
+  for (;;) {
     Sleep(1800000);
-  } while(1);
+    Bootstrap(opts);
+  }
   return nullptr;
+}
+
+static void StartThread(void* (*fn)(void*), void* arg) {
+  pthread_t thread;
+  int ret = pthread_create(&thread, nullptr, fn, arg);
+  if (ret) { fprintf(stderr, "pthread_create: %s\n", strerror(ret)); exit(1); }
+  pthread_detach(thread);
 }
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  sigaddset(&signals, SIGTERM);
+  if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) return 1;
   setbuf(stdout, NULL);
   CDnsSeedOpts opts;
   opts.ParseCommandLine(argc, argv);
+  options = &opts;
   printf("Supporting whitelisted filters: ");
   for (std::set<uint64_t>::const_iterator it = opts.filter_whitelist.begin(); it != opts.filter_whitelist.end(); it++) {
       if (it != opts.filter_whitelist.begin()) {
@@ -455,12 +382,13 @@ int main(int argc, char **argv) {
       printf("0x%lx", (unsigned long)*it);
   }
   printf("\n");
+  if (opts.fUseTestNet && opts.seedNodes.empty()) {
+    fprintf(stderr, "Testnet requires at least one --seednode.\n");
+    return 1;
+  }
   if (opts.tor) {
-    CService service(opts.tor, 9050);
-    if (service.IsValid()) {
-      printf("Using Tor proxy at %s\n", service.ToStringIPPort().c_str());
-      SetProxy(NET_TOR, service);
-    }
+    fprintf(stderr, "Tor v2 is obsolete and not supported by this seeder.\n");
+    return 1;
   }
   if (opts.ipv4_proxy) {
     CService service(opts.ipv4_proxy, 9050);
@@ -480,7 +408,6 @@ int main(int argc, char **argv) {
   if (opts.fUseTestNet) {
       printf("Using testnet.\n");
       std::copy(std::begin(pchMessageStart_testnet), std::end(pchMessageStart_testnet), std::begin(pchMessageStart));
-      seeds = testnet_seeds;
       fTestNet = true;
   }
   if (!opts.ns) {
@@ -495,46 +422,58 @@ int main(int argc, char **argv) {
     fprintf(stderr, "No e-mail address set. Please use -m.\n");
     exit(1);
   }
-  FILE *f = fopen("dnsseed.dat","r");
+  FILE *f = fopen(dbFile(), "rb");
   if (f) {
-    printf("Loading dnsseed.dat...");
-    CAutoFile cf(f);
-    cf >> db;
-    if (opts.fWipeBan)
-        db.banned.clear();
-    if (opts.fWipeIgnore)
-        db.ResetIgnores();
-    printf("done\n");
-  }
-  pthread_t threadDns, threadSeed, threadDump, threadStats;
-  if (fDNS) {
-    printf("Starting %i DNS threads for %s on %s (port %i)...", opts.nDnsThreads, opts.host, opts.ns, opts.nPort);
-    dnsThread.clear();
-    for (int i=0; i<opts.nDnsThreads; i++) {
-      dnsThread.push_back(new CDnsThread(&opts, i));
-      pthread_create(&threadDns, NULL, ThreadDNS, dnsThread[i]);
-      printf(".");
-      Sleep(20);
+    try {
+      printf("Loading %s...", dbFile());
+      CAutoFile cf(f);
+      cf >> db;
+      if (opts.fWipeBan) db.banned.clear();
+      if (opts.fWipeIgnore) db.ResetIgnores();
+      printf("done\n");
+    } catch (const std::exception& e) {
+      fprintf(stderr, "Cannot load %s: %s (original preserved)\n", dbFile(), e.what());
+      return 1;
     }
-    printf("done\n");
+  } else if (errno != ENOENT) {
+    perror(dbFile());
+    return 1;
   }
-  printf("Starting seeder...");
-  pthread_create(&threadSeed, NULL, ThreadSeeder, NULL);
-  printf("done\n");
-  printf("Starting %i crawler threads...", opts.nThreads);
-  pthread_attr_t attr_crawler;
-  pthread_attr_init(&attr_crawler);
-  pthread_attr_setstacksize(&attr_crawler, 0x20000);
-  for (int i=0; i<opts.nThreads; i++) {
-    pthread_t thread;
-    pthread_create(&thread, &attr_crawler, ThreadCrawler, &opts.nThreads);
+  if (fDNS) {
+    dnsOptions.host = opts.host;
+    dnsOptions.ns = opts.ns;
+    dnsOptions.mbox = opts.mbox;
+    dnsOptions.datattl = 60;
+    dnsOptions.nsttl = 3600;
+    dnsOptions.port = opts.nPort;
+    dnsOptions.bindAddress = opts.bindAddress;
+    dnsOptions.cb = GetIPList;
+    if (!dns_start(&dnsOptions, opts.nDnsThreads)) return 1;
+    printf("DNS listening on %s port %d (UDP/TCP) for %s\n", opts.bindAddress, opts.nPort, opts.host);
   }
-  pthread_attr_destroy(&attr_crawler);
-  printf("done\n");
-  signal(SIGINT, SIGINTHandler);
-  pthread_create(&threadStats, NULL, ThreadStats, NULL);
-  pthread_create(&threadDump, NULL, ThreadDumper, NULL);
-  void* res;
-  pthread_join(threadDump, &res);
-  return 0;
+  // Start with an immediate bootstrap; no dependency on our own DNS zone.
+  Bootstrap(opts);
+  StartThread(ThreadSeeder, &opts);
+  for (int i = 0; i < opts.nThreads; ++i) StartThread(ThreadCrawler, &opts.nThreads);
+  printf("Started %d crawler threads\n", opts.nThreads);
+  // Signals are consumed by this thread, never by an async signal handler.
+  // Dump every minute and on SIGTERM/SIGINT; the database is locked during serialization.
+  for (;;) {
+    struct timespec timeout = {60, 0};
+    int sig = sigtimedwait(&signals, nullptr, &timeout);
+    if (sig == SIGTERM || sig == SIGINT) {
+      printf("Stopping; saving peer database\n");
+      bool saved = DumpDb();
+      fflush(nullptr);
+      // Other workers are still alive: avoid running static destructors concurrently.
+      _Exit(saved ? 0 : 1);
+    }
+    if (sig < 0 && errno == EAGAIN) {
+      PrintStats();
+      DumpDb();
+    } else if (sig < 0 && errno != EINTR) {
+      perror("sigtimedwait");
+      _Exit(1);
+    }
+  }
 }

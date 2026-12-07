@@ -2,3 +2,6 @@
 dnsseed*
 litecoinz-seeder
 dnsstats.log
+
+/tests/test_db
+dnsstats-testnet.log

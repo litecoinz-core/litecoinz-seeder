@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <poll.h>
+#include <chrono>
+#include "bitcoin.h"
 
 #include "coin.h"
 #include "db.h"
@@ -26,6 +29,7 @@ class CNode {
   CAddress you;
   bool fGotVersion;
   bool fGotVerAck;
+  bool fGotAddr;
 
   int GetTimeout() {
       if (you.IsTor())
@@ -67,12 +71,11 @@ class CNode {
   void Send() {
     if (sock == INVALID_SOCKET) return;
     if (vSend.empty()) return;
-    int nBytes = send(sock, &vSend[0], vSend.size(), 0);
-    if (nBytes > 0) {
-      vSend.erase(vSend.begin(), vSend.begin() + nBytes);
-    } else {
-      close(sock);
-      sock = INVALID_SOCKET;
+    while (!vSend.empty()) {
+      int nBytes = send(sock, &vSend[0], vSend.size(), MSG_NOSIGNAL);
+      if (nBytes > 0) vSend.erase(vSend.begin(), vSend.begin() + nBytes);
+      else if (nBytes < 0 && errno == EINTR) continue;
+      else { closesocket(sock); sock = INVALID_SOCKET; break; }
     }
   }
 
@@ -83,7 +86,7 @@ class CNode {
     CAddress me(CService("0.0.0.0"));
     BeginMessage("version");
     int nBestHeight = GetRequireHeight();
-    string ver = "/litecoinz-seeder:0.01/";
+    string ver = "/litecoinz-seeder:0.02/";
     uint8_t fRelayTxs = 0;
     vSend << PROTOCOL_VERSION << nLocalServices << nTime << you << me << nLocalNonce << ver << nBestHeight << fRelayTxs;
     EndMessage();
@@ -112,7 +115,7 @@ class CNode {
       CAddress addrFrom;
       uint64 nNonce = 1;
       vRecv >> nVersion >> you.nServices >> nTime >> addrMe;
-      if (nVersion == 10300) nVersion = 300;
+      if (nVersion < REQUIRE_VERSION) { ban = 3600; return true; }
       if (nVersion >= 106 && !vRecv.empty())
         vRecv >> addrFrom >> nNonce;
       if (nVersion >= 106 && !vRecv.empty())
@@ -154,13 +157,25 @@ class CNode {
       return false;
     }
 
+    if (strCommand == "ping") {
+      uint64 nonce;
+      vRecv >> nonce;
+      BeginMessage("pong");
+      vSend << nonce;
+      EndMessage();
+      return false;
+    }
+
     if (strCommand == "addr" && vAddr) {
-      vector<CAddress> vAddrNew;
-      vRecv >> vAddrNew;
+      uint64 count = ReadCompactSize(vRecv);
+      if (count > 1000) throw std::ios_base::failure("oversized addr message");
+      vector<CAddress> vAddrNew(count);
+      for (auto& address : vAddrNew) vRecv >> address;
+      fGotAddr = true;
       // printf("%s: got %i addresses\n", ToString(you).c_str(), (int)vAddrNew.size());
       int64 now = time(NULL);
       vector<CAddress>::iterator it = vAddrNew.begin();
-      if (vAddrNew.size() > 1) {
+      if (!vAddrNew.empty()) {
         if (doneAfter == 0 || doneAfter > now + 1) doneAfter = now + 1;
       }
       while (it != vAddrNew.end()) {
@@ -172,7 +187,7 @@ class CNode {
         if (addr.nTime > now - 604800)
           vAddr->push_back(addr);
 //        printf("%s: added address %s (#%i)\n", ToString(you).c_str(), addr.ToString().c_str(), (int)(vAddr->size()));
-        if (vAddr->size() > 1000) {doneAfter = 1; return true; }
+        if (vAddr->size() >= 1000) {doneAfter = 1; return true; }
       }
       return false;
     }
@@ -201,7 +216,7 @@ class CNode {
       }
       string strCommand = hdr.GetCommand();
       unsigned int nMessageSize = hdr.nMessageSize;
-      if (nMessageSize > MAX_SIZE) {
+      if (nMessageSize > 4 * 1024 * 1024) {
         // printf("%s: BAD (message too large)\n", ToString(you).c_str());
         ban = 100000;
         return true;
@@ -214,7 +229,7 @@ class CNode {
         uint256 hash = Hash(vRecv.begin(), vRecv.begin() + nMessageSize);
         unsigned int nChecksum = 0;
         memcpy(&nChecksum, &hash, sizeof(nChecksum));
-        if (nChecksum != hdr.nChecksum) continue;
+        if (nChecksum != hdr.nChecksum) { ban = 100000; return true; }
       }
       CDataStream vMsg(vRecv.begin(), vRecv.begin() + nMessageSize, vRecv.nType, vRecv.nVersion);
       vRecv.ignore(nMessageSize);
@@ -226,7 +241,7 @@ class CNode {
   }
 
 public:
-  CNode(const CService& ip, vector<CAddress>* vAddrIn) : you(ip), nHeaderStart(-1), nMessageStart(-1), vAddr(vAddrIn), ban(0), doneAfter(0), nVersion(0) {
+  CNode(const CService& ip, vector<CAddress>* vAddrIn) : sock(INVALID_SOCKET), nHeaderStart(-1), nMessageStart(-1), nVersion(0), nStartingHeight(0), vAddr(vAddrIn), ban(0), doneAfter(0), you(ip), fGotAddr(false) {
     vSend.SetType(SER_NETWORK);
     vSend.SetVersion(0);
     vRecv.SetType(SER_NETWORK);
@@ -238,52 +253,38 @@ public:
     fGotVersion = false;
     fGotVerAck = false;
   }
+  ~CNode() { if (sock != INVALID_SOCKET) closesocket(sock); }
+
   bool Run() {
-    bool res = true;
-    if (!ConnectSocket(you, sock)) return false;
+    if (!ConnectSocket(you, sock, 5000)) return false;
+    struct timeval sendTimeout = {5, 0};
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout)) != 0)
+      return false;
     PushVersion();
     Send();
-    int64 now;
-    while (now = time(NULL), ban == 0 && (doneAfter == 0 || doneAfter > now) && sock != INVALID_SOCKET) {
-      char pchBuf[0x10000];
-      fd_set set;
-      FD_ZERO(&set);
-      FD_SET(sock,&set);
-      struct timeval wa;
-      if (doneAfter) {
-        wa.tv_sec = doneAfter - now;
-        wa.tv_usec = 0;
-      } else {
-        wa.tv_sec = GetTimeout();
-        wa.tv_usec = 0;
-      }
-      int ret = select(sock+1, &set, NULL, &set, &wa);
-      if (ret != 1) {
-        if (!doneAfter) res = false;
-        break;
-      }
-      int nBytes = recv(sock, pchBuf, sizeof(pchBuf), 0);
-      int nPos = vRecv.size();
-      if (nBytes > 0) {
-        vRecv.resize(nPos + nBytes);
-        memcpy(&vRecv[nPos], pchBuf, nBytes);
-      } else if (nBytes == 0) {
-        // printf("%s: BAD (connection closed prematurely)\n", ToString(you).c_str());
-        res = false;
-        break;
-      } else {
-        // printf("%s: BAD (connection error)\n", ToString(you).c_str());
-        res = false;
-        break;
-      }
-      ProcessMessages();
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(GetTimeout() + 5);
+    while (ban == 0 && sock != INVALID_SOCKET) {
+      auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+      if (doneAfter) remaining = std::min<int64_t>(remaining, (doneAfter - time(NULL)) * 1000);
+      if (remaining <= 0) break;
+      struct pollfd fd = {static_cast<int>(sock), POLLIN, 0};
+      int ret = poll(&fd, 1, static_cast<int>(remaining));
+      if (ret < 0 && errno == EINTR) continue;
+      if (ret <= 0) break;
+      char buf[16384];
+      int nBytes = recv(sock, buf, sizeof(buf), 0);
+      if (nBytes <= 0) break;
+      vRecv.write(buf, nBytes);
+      if (ProcessMessages()) break;
       Send();
+      if (fGotVersion && fGotVerAck && !vAddr && vSend.empty()) break;
     }
-    if (sock == INVALID_SOCKET) res = false;
-    close(sock);
-    sock = INVALID_SOCKET;
-    return (ban == 0) && res;
+    return ban == 0 && sock != INVALID_SOCKET && fGotVersion && fGotVerAck;
   }
+
+  uint64_t GetServices() const { return you.nServices; }
+  bool GotAddr() const { return fGotAddr; }
 
   int GetBan() {
     return ban;
@@ -302,7 +303,8 @@ public:
   }
 };
 
-bool TestNode(const CService &cip, int &ban, int &clientV, std::string &clientSV, int &blocks, vector<CAddress>* vAddr) {
+bool TestNode(const CService &cip, int &ban, int &clientV, std::string &clientSV, int &blocks, uint64_t &services, bool &gotAddr, vector<CAddress>* vAddr) {
+  services = 0; gotAddr = false;
   try {
     CNode node(cip, vAddr);
     bool ret = node.Run();
@@ -314,21 +316,11 @@ bool TestNode(const CService &cip, int &ban, int &clientV, std::string &clientSV
     clientV = node.GetClientVersion();
     clientSV = node.GetClientSubVersion();
     blocks = node.GetStartingHeight();
+    if (ret) { services = node.GetServices(); gotAddr = node.GotAddr(); }
 //  printf("%s: %s!!!\n", cip.ToString().c_str(), ret ? "GOOD" : "BAD");
     return ret;
-  } catch(std::ios_base::failure& e) {
+  } catch(const std::exception& e) {
     ban = 0;
     return false;
   }
 }
-
-/*
-int main(void) {
-  CService ip("litecoinz.litecoinz.org", 29333, true);
-  vector<CAddress> vAddr;
-  vAddr.clear();
-  int ban = 0;
-  bool ret = TestNode(ip, ban, vAddr);
-  printf("ret=%s ban=%i vAddr.size()=%i\n", ret ? "good" : "bad", ban, (int)vAddr.size());
-}
-*/

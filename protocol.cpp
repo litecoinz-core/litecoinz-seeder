@@ -7,6 +7,8 @@
 #include <stdexcept>
 
 #include "protocol.h"
+
+unsigned char pchMessageStart[4] = {0xd8, 0xcf, 0xcd, 0x93};
 #include "util.h"
 #include "netbase.h"
 
@@ -34,7 +36,8 @@ CMessageHeader::CMessageHeader()
 CMessageHeader::CMessageHeader(const char* pszCommand, unsigned int nMessageSizeIn)
 {
     memcpy(pchMessageStart, ::pchMessageStart, sizeof(pchMessageStart));
-    strncpy(pchCommand, pszCommand, COMMAND_SIZE);
+    memset(pchCommand, 0, sizeof(pchCommand));
+    memcpy(pchCommand, pszCommand, std::min(strlen(pszCommand), sizeof(pchCommand)));
     nMessageSize = nMessageSizeIn;
     nChecksum = 0;
 }

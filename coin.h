@@ -7,13 +7,11 @@
 
 #include <string>
 
-static const std::string mainnet_seeds[] = {"dnsseed.litecoinz.org", ""};
-static const std::string testnet_seeds[] = {"dnsseed-testnet.litecoinz.org", ""};
 
 static const int mainnet_port = 29333;
 static const int testnet_port = 39333;
 
-static unsigned char pchMessageStart[4] = { 0xd8, 0xcf, 0xcd, 0x93 };
-static unsigned char pchMessageStart_testnet[4] = { 0xfe, 0x90, 0x86, 0x5d };
+extern unsigned char pchMessageStart[4];
+static const unsigned char pchMessageStart_testnet[4] = { 0xfe, 0x90, 0x86, 0x5d };
 
 #endif // __INCLUDED_COIN_H__

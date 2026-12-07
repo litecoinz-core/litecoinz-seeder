@@ -1,0 +1,5 @@
+# Replace SEED_NS with the actual delegated nameserver hostname before installing.
+SEED_HOST=dnsseed.litecoinz.org
+SEED_NS=ns.example.com
+SEED_MBOX=hostmaster.litecoinz.org
+SEED_BIND=51.195.103.81

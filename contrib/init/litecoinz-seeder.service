@@ -1,14 +1,26 @@
 [Unit]
-Description=LitecoinZ Seeder
-After=network.target
+Description=LitecoinZ DNS Seeder
+Wants=network-online.target
+After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/litecoinz-seeder -h dnsseed.example.com -n vps.example.com -m satoshin.gmx.com
-User=root
-Group=root
-
-Restart=on-failure
+Type=simple
+User=litecoinz-seeder
+Group=litecoinz-seeder
+StateDirectory=litecoinz-seeder
+WorkingDirectory=/var/lib/litecoinz-seeder
+EnvironmentFile=/etc/default/litecoinz-seeder
+ExecStart=/usr/local/bin/litecoinz-seeder --host ${SEED_HOST} --ns ${SEED_NS} --mbox ${SEED_MBOX} --bind ${SEED_BIND}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target
