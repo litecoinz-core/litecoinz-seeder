@@ -5,7 +5,11 @@ addresses over authoritative DNS (UDP and TCP). It is not a recursive resolver.
 
 ## Build and regression tests
 
-On Ubuntu/Debian:
+Linux builds require glibc 2.38 or newer for the native `strlcpy()`
+function (for example, Ubuntu 24.04 LTS or Debian 13). The bundled legacy
+string-copy implementations are no longer required.
+
+On supported Ubuntu/Debian releases:
 
 ```sh
 sudo apt-get install build-essential libboost-dev libssl-dev python3

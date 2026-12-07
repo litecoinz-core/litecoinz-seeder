@@ -1,4 +1,4 @@
-FROM debian:stretch-slim as build
+FROM ubuntu:24.04 AS build
 
 # Install our build dependencies
 RUN apt-get update \
@@ -14,7 +14,7 @@ WORKDIR /usr/local/src
   
 RUN make
 
-FROM debian:stretch-slim
+FROM ubuntu:24.04
 
 # Install our run dependencies
 RUN apt-get update \
