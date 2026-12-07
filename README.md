@@ -1,4 +1,6 @@
-# LitecoinZ Seeder
+# LitecoinZ Seeder v0.2.0
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 The seeder discovers LitecoinZ peers via the P2P protocol and serves verified
 addresses over authoritative DNS (UDP and TCP). It is not a recursive resolver.
@@ -16,7 +18,13 @@ sudo apt-get install build-essential libboost-dev libssl-dev python3
 make -j"$(nproc)"
 make test
 sudo make install
+litecoinz-seeder --version
 ```
+
+The application version is defined in `version.h` and is used by `--version`,
+the startup banner and the P2P user agent. It is independent of the P2P
+protocol version and the database serialization format. Update `version.h`,
+this release heading and the changelog when preparing a new release.
 
 The mainnet bootstrap uses two operator-maintained peers, `51.195.103.81:29333`
 and `145.239.87.173:29333`. No DNS lookup of the seed's own zone is required.

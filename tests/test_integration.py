@@ -2,6 +2,7 @@
 """Offline integration: a mock LitecoinZ peer and real UDP/TCP DNS sockets."""
 import hashlib
 import pathlib
+import re
 import socket
 import struct
 import subprocess
@@ -12,6 +13,29 @@ import time
 BIN = pathlib.Path(__file__).resolve().parents[1] / 'litecoinz-seeder'
 HOST = 'dnsseed.litecoinz.org'
 NS = ['ns-seeder1.litecoinz.org', 'ns-seeder2.litecoinz.org']
+# Keep tests tied to the release metadata, not a second hard-coded version.
+VERSION_HEADER = (BIN.parent / 'version.h').read_text()
+VERSION = '.'.join(re.search(r'^#define SEEDER_VERSION_' + part + r' (\d+)$',
+                             VERSION_HEADER, re.MULTILINE).group(1)
+                   for part in ('MAJOR', 'MINOR', 'PATCH'))
+BANNER = 'LitecoinZ Seeder v' + VERSION
+USER_AGENT = ('/litecoinz-seeder:' + VERSION + '/').encode('ascii')
+
+
+def test_version():
+    with tempfile.TemporaryDirectory() as tmp:
+        for option in ('--version', '-V'):
+            result = subprocess.run([str(BIN), option], cwd=tmp, capture_output=True, timeout=3)
+            assert result.returncode == 0 and not result.stderr, result
+            assert result.stdout == (BANNER + '\n').encode(), result.stdout
+        help_result = subprocess.run([str(BIN), '--help'], cwd=tmp, capture_output=True, timeout=3)
+        assert help_result.returncode == 0, help_result
+        assert BANNER.encode() in help_result.stdout + help_result.stderr
+        assert b'--version' in help_result.stdout + help_result.stderr
+        assert not list(pathlib.Path(tmp).iterdir()), 'version/help created state files'
+    assert (BIN.parent / 'README.md').read_text().splitlines()[0] == '# ' + BANNER
+    assert '## [' + VERSION + ']' in (BIN.parent / 'CHANGELOG.md').read_text()
+    print('PASS: CLI version, help, release metadata and side-effect-free version query')
 
 
 def read_exact(sock, n):
@@ -48,6 +72,11 @@ def mock_peer(listener, magic, height, errors):
             peer.settimeout(8)
             cmd, payload = read_message(peer, magic)
             assert cmd == b'version' and struct.unpack('<i', payload[:4])[0] == 170015
+            # Version header (20 bytes), two network addresses (26 each), nonce (8),
+            # then a CompactSize-prefixed user agent and the height/relay fields.
+            assert len(USER_AGENT) < 253
+            assert payload[80] == len(USER_AGENT), payload
+            assert payload[81:81+len(USER_AGENT)] == USER_AGENT, payload
             sub = b'/LitecoinZ:mock/'
             addr = address('127.0.0.1', listener.getsockname()[1])
             version = struct.pack('<iQq', 170015, 0x409, int(time.time())) + addr*2
@@ -306,7 +335,9 @@ def run(testnet, ns_args, expected_ns, truncated=False):
                 # The mock has completed its handshake; allow the worker to commit.
                 for _ in range(30):
                     log.seek(0)
-                    if 'addr_response=1' in log.read():
+                    output = log.read()
+                    if 'addr_response=1' in output:
+                        assert output.splitlines()[0] == BANNER, output
                         break
                     time.sleep(.1)
                 else:
@@ -326,6 +357,7 @@ def run(testnet, ns_args, expected_ns, truncated=False):
 
 
 if __name__ == '__main__':
+    test_version()
     # Both active instances have the same canonical NS order and SOA MNAME.
     run(False, ['--ns', ','.join(NS)], NS)
     run(True, ['--ns', NS[0].upper() + '.', '--ns', NS[1], '--ns', NS[0]], NS)

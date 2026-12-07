@@ -9,6 +9,7 @@
 #include "protocol.h"
 #include "serialize.h"
 #include "uint256.h"
+#include "version.h"
 
 #define BITCOIN_SEED_NONCE  0x0539a019ca550825ULL
 
@@ -86,7 +87,7 @@ class CNode {
     CAddress me(CService("0.0.0.0"));
     BeginMessage("version");
     int nBestHeight = GetRequireHeight();
-    string ver = "/litecoinz-seeder:0.02/";
+    string ver = SEEDER_USER_AGENT;
     uint8_t fRelayTxs = 0;
     vSend << PROTOCOL_VERSION << nLocalServices << nTime << you << me << nLocalNonce << ver << nBestHeight << fRelayTxs;
     EndMessage();

@@ -34,6 +34,6 @@ EXPOSE 53/udp
 ENTRYPOINT ["./litecoinz-seeder"]
 
 CMD ["-h", "dnsseed.litecoinz.org", \
-     "-n", "vps.litecoinz.org", \
-     "-m", "dns.cloudflare.com", \
+     "-n", "ns-seeder1.litecoinz.org,ns-seeder2.litecoinz.org", \
+     "-m", "hostmaster.litecoinz.org", \
      "-p", "53"]

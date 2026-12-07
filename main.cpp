@@ -13,6 +13,7 @@
 #include <ctime>
 #include <stdexcept>
 #include "fixedseeds.h"
+#include "version.h"
 
 #include "bitcoin.h"
 #include "db.h"
@@ -73,7 +74,7 @@ public:
   }
 
   void ParseCommandLine(int argc, char **argv) {
-    static const char *help = "litecoinz-seeder\n"
+    static const char *help = SEEDER_VERSION_BANNER "\n"
                               "Usage: %s -h <host> -n <ns> [-m <mbox>] [-t <threads>] [-p <port>]\n"
                               "\n"
                               "Options:\n"
@@ -92,6 +93,7 @@ public:
                               "--testnet       Use testnet\n"
                               "--wipeban       Wipe list of banned nodes\n"
                               "--wipeignore    Wipe list of ignored nodes\n"
+                              "-V, --version   Show application version and exit\n"
                               "-?, --help      Show this text\n"
                               "\n";
     bool showHelp = false;
@@ -113,11 +115,12 @@ public:
         {"testnet", no_argument, &fUseTestNet, 1},
         {"wipeban", no_argument, &fWipeBan, 1},
         {"wipeignore", no_argument, &fWipeIgnore, 1},
+        {"version", no_argument, 0, 'V'},
         {"help", no_argument, 0, '?'},
         {0, 0, 0, 0}
       };
       int option_index = 0;
-      int c = getopt_long(argc, argv, "h:n:m:t:p:d:o:i:k:w:b:s:?", long_options, &option_index);
+      int c = getopt_long(argc, argv, "h:n:m:t:p:d:o:i:k:w:b:s:V?", long_options, &option_index);
       if (c == -1) break;
       switch (c) {
         case 'h': {
@@ -186,6 +189,11 @@ public:
             filter_whitelist.insert(l);
           }
           break;
+        }
+
+        case 'V': {
+          puts(SEEDER_VERSION_BANNER);
+          exit(0);
         }
 
         case '?': {
@@ -408,6 +416,7 @@ int main(int argc, char **argv) {
   CDnsSeedOpts opts;
   opts.ParseCommandLine(argc, argv);
   options = &opts;
+  puts(SEEDER_VERSION_BANNER);
   printf("Supporting whitelisted filters: ");
   for (std::set<uint64_t>::const_iterator it = opts.filter_whitelist.begin(); it != opts.filter_whitelist.end(); it++) {
       if (it != opts.filter_whitelist.begin()) {
