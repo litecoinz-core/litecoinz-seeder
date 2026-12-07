@@ -77,6 +77,25 @@ dig @127.0.0.1 -p 5353 x9.dnsseed.litecoinz.org A +norecurse
 dig @127.0.0.1 -p 5353 x9.dnsseed.litecoinz.org A +norecurse +tcp
 ```
 
+### EDNS(0) and DNS transport
+
+The server implements basic EDNS(0) negotiation (RFC 6891). UDP replies
+without OPT are limited to 512 bytes. For EDNS queries, the limit is the
+smaller of the client-advertised size (at least 512) and 1232 bytes; every
+EDNS reply, including errors and truncation, includes an OPT record when
+its request OPT can be parsed. TCP is not limited by the advertised UDP
+size. Unknown options/flags are ignored, malformed OPTs yield FORMERR,
+and unsupported EDNS versions yield BADVERS. The DO bit is echoed, but
+this unsigned zone does not serve DNSSEC signatures or validate DNSSEC.
+DNS Cookies, ECS, TSIG and zone transfers are not implemented. No new
+configuration is required. The 1232-byte policy reduces fragmentation risk.
+
+```sh
+dig @127.0.0.1 -p 5353 dnsseed.litecoinz.org NS +edns=0 +bufsize=1232 +norecurse
+dig @127.0.0.1 -p 5353 dnsseed.litecoinz.org NS +noedns +norecurse
+dig @127.0.0.1 -p 5353 dnsseed.litecoinz.org NS +edns=1 +noednsneg +norecurse
+```
+
 `x9` requires both NODE_NETWORK (1) and NODE_WITNESS (8), as requested by
 LitecoinZ Core. A correctly functioning seeder can return NOERROR with no
 answers if no peer is currently eligible. It must not fabricate a response.

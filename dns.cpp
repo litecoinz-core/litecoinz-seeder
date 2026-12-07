@@ -21,7 +21,11 @@
 
 #include "dns.h"
 
-#define BUFLEN 512
+// Conservative UDP payload limit (RFC 6891; DNS Flag Day 2020).
+static constexpr size_t UDP_LEGACY = 512;
+static constexpr size_t UDP_EDNS = 1232;
+static constexpr size_t OPT_SIZE = 11;
+static constexpr size_t DNS_MAX = 65535;
 
 typedef enum {
   CLASS_IN = 1,
@@ -36,55 +40,32 @@ typedef enum {
   TYPE_MX = 15,
   TYPE_AAAA = 28,
   TYPE_SRV = 33,
+  TYPE_OPT = 41,
+  QTYPE_IXFR = 251,
+  QTYPE_AXFR = 252,
   QTYPE_ANY = 255
 } dns_type;
 
 
-//  0: ok
-// -1: premature end of input, forward reference, component > 63 char, invalid character
-// -2: insufficient space in output
-int static parse_name(const unsigned char **inpos, const unsigned char *inend, const unsigned char *inbuf, char *buf, size_t bufsize) {
-  size_t bufused = 0;
-  int init = 1;
-  do {
-    if (*inpos == inend)
-      return -1;
-    // read length of next component
-    int octet = *((*inpos)++);
-    if (octet == 0) {
-      buf[bufused] = 0;
-      return 0;
+// A single-question QUERY cannot compress its first name against an earlier
+// name. Parse it directly, with an explicit 255-octet wire length limit.
+// This callback accepts textual hostnames, not arbitrary binary DNS labels.
+static bool read_question_name(const unsigned char*& pos, const unsigned char* end,
+                               char (&name)[256]) {
+  const unsigned char* start = pos;
+  size_t used = 0;
+  for (;;) {
+    if (pos >= end || pos - start >= 255) return false;
+    unsigned int n = *pos++;
+    if (!n) { name[used] = 0; return true; }
+    if (n > 63 || end - pos < n || pos - start + n >= 255) return false;
+    if (used) name[used++] = '.';
+    for (unsigned int i = 0; i < n; ++i) {
+      unsigned char c = *pos++;
+      if (c == '.' || c == 0) return false;
+      name[used++] = c;
     }
-    // add dot in output
-    if (!init) {
-      if (bufused == bufsize-1)
-        return -2;
-      buf[bufused++] = '.';
-    } else
-      init = 0;
-    // handle references
-    if ((octet & 0xC0) == 0xC0) {
-      if (*inpos == inend)
-        return -1;
-      int ref = ((octet - 0xC0) << 8) + *((*inpos)++);
-      if (ref < 0 || ref >= (*inpos)-inbuf-2) return -1;
-      const unsigned char *newbuf = inbuf + ref;
-      return parse_name(&newbuf, (*inpos) - 2, inbuf, buf+bufused, bufsize-bufused);
-    }
-    if (octet > 63) return -1;
-    // copy label
-    while (octet) {
-      if (*inpos == inend)
-        return -1;
-      if (bufused == bufsize-1)
-        return -2;
-      int c = *((*inpos)++);
-      if (c == '.' || c == 0)
-        return -1;
-      octet--;
-      buf[bufused++] = c;
-    }
-  } while(1);
+  }
 }
 
 //  0: k
@@ -245,51 +226,156 @@ int static write_record_soa(unsigned char** outpos, const unsigned char *outend,
   return error;
 }
 
-static ssize_t set_error(unsigned char* outbuf, int error) {
-  outbuf[3] = error & 15;
-  memset(outbuf + 4, 0, 8);
-  return 12;
+static unsigned int read_u16(const unsigned char* p) {
+  return (static_cast<unsigned int>(p[0]) << 8) | p[1];
+}
+
+struct EdnsRequest {
+  bool present = false;
+  unsigned int payload = UDP_LEGACY;
+  unsigned int version = 0;
+  bool dnssec_ok = false;
+};
+
+// Validate RR owner names iteratively. Bound compression traversal and the
+// expanded name length, and never follow a forward or header pointer.
+static bool skip_name(const unsigned char*& pos, const unsigned char* end,
+                      const unsigned char* base) {
+  const unsigned char* p = pos;
+  bool jumped = false;
+  size_t expanded = 1;
+  unsigned int jumps = 0;
+  for (;;) {
+    if (p >= end) return false;
+    unsigned int n = *p++;
+    if (!n) {
+      if (!jumped) pos = p;
+      return true;
+    }
+    if ((n & 0xc0) == 0xc0) {
+      if (p >= end || ++jumps > 128) return false;
+      const unsigned char* pointer = p - 1;
+      unsigned int offset = ((n & 0x3f) << 8) | *p++;
+      if (offset < 12 || offset >= static_cast<size_t>(pointer - base)) return false;
+      if (!jumped) pos = p;
+      jumped = true;
+      end = pointer;
+      p = base + offset;
+      continue;
+    }
+    if (n > 63 || static_cast<size_t>(end - p) < n || (expanded += n + 1) > 255) return false;
+    p += n;
+  }
+}
+
+// Validate section counts, RR framing and EDNS option TLVs. Unknown options
+// and flags are ignored, never echoed. OPT must occur once, at the root, in
+// Additional. Remember recognizable malformed OPTs for EDNS FORMERR replies.
+static bool read_sections(const unsigned char* p, const unsigned char* end,
+                          const unsigned char* base, EdnsRequest& edns) {
+  for (int section = 0; section < 3; ++section) {
+    unsigned int count = read_u16(base + 6 + section * 2);
+    for (unsigned int i = 0; i < count; ++i) {
+      const unsigned char* owner = p;
+      if (!skip_name(p, end, base) || end - p < 10) return false;
+      const unsigned int type = read_u16(p);
+      const unsigned int rdlen = read_u16(p + 8);
+      if (type == TYPE_OPT) {
+        if (edns.present) return false;
+        edns.present = true;
+        edns.payload = std::max<unsigned int>(UDP_LEGACY, read_u16(p + 2));
+        edns.version = p[5];
+        edns.dnssec_ok = (p[6] & 0x80) != 0;
+        if (section != 2 || *owner != 0 || p != owner + 1) return false;
+      }
+      p += 10;
+      if (end - p < rdlen) return false;
+      const unsigned char* next = p + rdlen;
+      if (type == TYPE_OPT && edns.version == 0) {
+        while (p < next) {
+          if (next - p < 4) return false;
+          unsigned int len = read_u16(p + 2);
+          p += 4;
+          if (next - p < len) return false;
+          p += len;
+        }
+      }
+      p = next;
+    }
+  }
+  return p == end;
+}
+
+// Advertise our receive policy, not the client's UDP size. Copying DO does
+// not assert DNSSEC validation or the presence of signed data.
+static void write_opt(unsigned char*& p, const EdnsRequest& edns, unsigned int rcode) {
+  *p++ = 0; // root owner
+  *p++ = 0; *p++ = TYPE_OPT;
+  *p++ = UDP_EDNS >> 8; *p++ = UDP_EDNS & 255;
+  *p++ = rcode >> 4;
+  *p++ = 0; // highest supported EDNS version
+  *p++ = edns.dnssec_ok ? 0x80 : 0;
+  *p++ = 0;
+  *p++ = 0; *p++ = 0; // empty option list
 }
 
 static ssize_t dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insize,
-                         unsigned char* outbuf, size_t capacity) {
-  if (insize < 12 || (inbuf[2] & 128)) return -1; // Never answer a response.
+                         unsigned char* outbuf, size_t capacity, bool tcp) {
+  if (insize < 12 || capacity < UDP_LEGACY || (inbuf[2] & 128)) return -1;
   memset(outbuf, 0, 12);
   memcpy(outbuf, inbuf, 2);
-  outbuf[2] = 128 | (inbuf[2] & 1); // QR, preserve RD, never offer recursion.
-  if (inbuf[2] & 120) return set_error(outbuf, 4);
-  if (inbuf[4] != 0 || inbuf[5] != 1) return set_error(outbuf, 1);
-  const unsigned char *inpos = inbuf + 12;
-  const unsigned char *inend = inbuf + insize;
-  char name[256];
-  // A single question has no earlier name to compress against. Reject pointers
-  // in the question rather than copying attacker-controlled compression offsets.
-  for (const unsigned char* p = inpos;;) {
-    if (p >= inend || *p > 63) return set_error(outbuf, 1);
-    if (*p == 0) break;
-    if (inend - p <= *p) return set_error(outbuf, 1);
-    p += *p + 1;
+  const unsigned int opcode = inbuf[2] & 0x78;
+  outbuf[2] = 128 | opcode | (inbuf[2] & 1); // QR, opcode, RD; no recursion.
+  outbuf[3] = inbuf[3] & 0x10; // CD; never set AD.
+  const unsigned char* inpos = inbuf + 12;
+  const unsigned char* inend = inbuf + insize;
+  unsigned char* outpos = outbuf + 12;
+  EdnsRequest edns;
+  auto finish = [&](unsigned int rcode) -> ssize_t {
+    outbuf[3] = (outbuf[3] & 0xf0) | (rcode & 15);
+    if (edns.present) {
+      write_opt(outpos, edns, rcode);
+      outbuf[11] = 1;
+    }
+    return outpos - outbuf;
+  };
+  const unsigned int qd = read_u16(inbuf + 4);
+  if (qd > 1) return finish(opcode ? 4 : 1);
+  char name[256] = {};
+  int typ = 0, cls = 0;
+  if (qd == 1) {
+    if (!read_question_name(inpos, inend, name) || inend - inpos < 4)
+      return finish(1);
+    typ = read_u16(inpos);
+    cls = read_u16(inpos + 2);
+    inpos += 4;
+    // Echo the exact validated, uncompressed question even in error replies.
+    memcpy(outpos, inbuf + 12, inpos - (inbuf + 12));
+    outpos += inpos - (inbuf + 12);
+    outbuf[5] = 1;
   }
-  if (parse_name(&inpos, inend, inbuf, name, sizeof(name)) != 0 || inend - inpos < 4)
-    return set_error(outbuf, 1);
+  if (!read_sections(inpos, inend, inbuf, edns)) return finish(1);
+  if (edns.present && edns.version != 0) return finish(16);
+  if (opcode) return finish(4); // NOTIMP, preserve original opcode.
+  // RFC 9619 permits empty QUERY messages (e.g. EDNS capability probes).
+  // There is no question to resolve, and this server has no cookie state.
+  if (qd == 0) return finish(read_u16(inbuf + 6) || read_u16(inbuf + 8) ? 1 : 0);
+  if (typ == QTYPE_AXFR || typ == QTYPE_IXFR) return finish(5); // no zone transfers
+  if (read_u16(inbuf + 6) || read_u16(inbuf + 8)) return finish(1);
   int namel = strlen(name), hostl = strlen(opt->host);
   bool apex = strcasecmp(name, opt->host) == 0;
   if (!apex && (namel < hostl + 2 || name[namel-hostl-1] != '.' || strcasecmp(name+namel-hostl,opt->host)))
-    return set_error(outbuf, 5);
-  int typ = (inpos[0] << 8) | inpos[1];
-  int cls = (inpos[2] << 8) | inpos[3];
-  if (cls != CLASS_IN && cls != QCLASS_ANY) return set_error(outbuf, 5);
-  unsigned char* outpos = outbuf + 12;
-  const unsigned char* outend = outbuf + capacity;
-  if (write_name(&outpos, outend, name, -1) || outend - outpos < 4)
-    return set_error(outbuf, 1);
-  memcpy(outpos, inpos, 4); outpos += 4;
-  outbuf[5] = 1;
+    return finish(5);
+  if (cls != CLASS_IN && cls != QCLASS_ANY) return finish(5);
+  // Reserve OPT space even for a truncated response. TCP ignores the UDP size.
+  size_t limit = tcp ? capacity : std::min(capacity, edns.present ?
+                   std::min<size_t>(edns.payload, UDP_EDNS) : UDP_LEGACY);
+  const unsigned char* outend = outbuf + limit - (edns.present ? OPT_SIZE : 0);
   outbuf[2] |= 4; // authoritative
   addr_t addr[32];
   int naddr = opt->cb((void*)opt, name, addr, 32, typ == TYPE_A || typ == QTYPE_ANY,
                       typ == TYPE_AAAA || typ == QTYPE_ANY);
-  if (naddr < 0) outbuf[3] = 3; // NXDOMAIN for unsupported names/filters.
+  const unsigned int rcode = naddr < 0 ? 3 : 0; // NXDOMAIN for unsupported names/filters.
   auto answer = [&](int ret) {
     if (ret) outbuf[2] |= 2; // TC: retry over TCP.
     else ++outbuf[7];
@@ -310,11 +396,24 @@ static ssize_t dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   if (apex && (typ == TYPE_SOA || typ == QTYPE_ANY))
     answer(write_record_soa(&outpos, outend, "", 12, CLASS_IN, opt->nsttl,
                             opt->nameservers.front().c_str(), opt->mbox, 2, 3600, 600, 86400, 60));
-  for (int n = 0; n < naddr && n < 32; ++n) {
-    int ret = addr[n].v == 4 ? write_record_a(&outpos, outend, "", 12, CLASS_IN, opt->datattl, &addr[n])
-                              : write_record_aaaa(&outpos, outend, "", 12, CLASS_IN, opt->datattl, &addr[n]);
-    answer(ret);
-    if (ret) break;
+  // Keep the address RRsets intact as well. A and AAAA are independent sets;
+  // if one does not fit, omit that complete set and signal TCP fallback.
+  for (int family : {4, 6}) {
+    unsigned char* start = outpos;
+    unsigned int count = 0;
+    for (int n = 0; n < naddr && n < 32; ++n) {
+      if (addr[n].v != family) continue;
+      int ret = family == 4 ? write_record_a(&outpos, outend, "", 12, CLASS_IN, opt->datattl, &addr[n])
+                            : write_record_aaaa(&outpos, outend, "", 12, CLASS_IN, opt->datattl, &addr[n]);
+      if (ret) {
+        outpos = start;
+        count = 0;
+        outbuf[2] |= 2;
+        break;
+      }
+      ++count;
+    }
+    outbuf[7] += count;
   }
   if (!outbuf[7] && !(outbuf[2] & 2)) {
     // Short negative caching is important during cold bootstrap.
@@ -322,7 +421,7 @@ static ssize_t dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
                          opt->nameservers.front().c_str(), opt->mbox, 2, 3600, 600, 86400, 60)) outbuf[2] |= 2;
     else ++outbuf[9];
   }
-  return outpos - outbuf;
+  return finish(rcode);
 }
 
 struct DnsWorker {
@@ -333,13 +432,13 @@ struct DnsWorker {
 static void* udp_worker(void* arg) {
   DnsWorker worker = *static_cast<DnsWorker*>(arg);
   for (;;) {
-    unsigned char inbuf[4096], outbuf[512];
+    unsigned char inbuf[DNS_MAX], outbuf[UDP_EDNS];
     sockaddr_storage peer;
     socklen_t len = sizeof(peer);
     ssize_t n = recvfrom(worker.fd, inbuf, sizeof(inbuf), MSG_TRUNC, (sockaddr*)&peer, &len);
     if (n <= 0 || n > (ssize_t)sizeof(inbuf)) continue;
     ++worker.opt->nRequests;
-    ssize_t ret = dnshandle(worker.opt, inbuf, n, outbuf, sizeof(outbuf));
+    ssize_t ret = dnshandle(worker.opt, inbuf, n, outbuf, sizeof(outbuf), false);
     if (ret > 0) sendto(worker.fd, outbuf, ret, 0, (sockaddr*)&peer, len);
   }
 }
@@ -368,13 +467,13 @@ static void* tcp_worker(void* arg) {
     if (fd < 0) continue;
     // Bound the lifetime of a connection and permit multiple DNS requests.
     const auto deadline = Clock::now() + std::chrono::seconds(5);
-    unsigned char len[2], inbuf[4096], outbuf[4098];
+    unsigned char len[2], inbuf[DNS_MAX], outbuf[DNS_MAX + 2];
     for (int q = 0; q < 16; ++q) {
       if (!transfer(fd, len, 2, false, deadline)) break;
       size_t n = (len[0] << 8) | len[1];
       if (n < 12 || n > sizeof(inbuf) || !transfer(fd, inbuf, n, false, deadline)) break;
       ++worker.opt->nRequests;
-      ssize_t ret = dnshandle(worker.opt, inbuf, n, outbuf+2, sizeof(outbuf)-2);
+      ssize_t ret = dnshandle(worker.opt, inbuf, n, outbuf+2, sizeof(outbuf)-2, true);
       if (ret <= 0) break;
       outbuf[0] = ret >> 8; outbuf[1] = ret & 255;
       if (!transfer(fd, outbuf, ret+2, true, deadline)) break;

@@ -5,3 +5,5 @@ dnsstats.log
 
 /tests/test_db
 dnsstats-testnet.log
+
+/tests/test_dns

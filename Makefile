@@ -9,7 +9,7 @@ litecoinz-seeder: dns.o bitcoin.o netbase.o protocol.o db.o main.o util.o
 
 .PHONY: clean
 clean:
-	rm -f *o litecoinz-seeder tests/test_db
+	rm -f *o litecoinz-seeder tests/test_db tests/test_dns
 
 PREFIX = /usr/local
 
@@ -23,9 +23,13 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/litecoinz-seeder
 
 .PHONY: test
-test: litecoinz-seeder tests/test_db
+test: litecoinz-seeder tests/test_db tests/test_dns
 	./tests/test_db
+	./tests/test_dns
 	python3 tests/test_integration.py
 
 tests/test_db: tests/test_db.cpp main.cpp dns.o bitcoin.o netbase.o protocol.o db.o util.o
 	$(CXX) -std=c++11 -pthread $(CXXFLAGS) -o $@ $< dns.o bitcoin.o netbase.o protocol.o db.o util.o -lcrypto
+
+tests/test_dns: tests/test_dns.cpp dns.cpp dns.h
+	$(CXX) -std=c++11 -pthread $(CXXFLAGS) -o $@ $<

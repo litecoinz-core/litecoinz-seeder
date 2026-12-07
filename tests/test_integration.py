@@ -100,7 +100,7 @@ def dns_records(response):
             typ, cls, ttl, size = struct.unpack_from('>HHIH', response, pos)
             pos += 10
             end = pos + size
-            assert cls == 1 and end <= len(response)
+            assert (typ == 41 or cls == 1) and end <= len(response)
             if typ == 2:
                 data, pos = dns_name(response, pos)
             elif typ == 6:
@@ -108,6 +108,9 @@ def dns_records(response):
                 rname, pos = dns_name(response, pos)
                 data = (mname, rname, *struct.unpack_from('>5I', response, pos))
                 pos += 20
+            elif typ == 41:
+                data = (cls, response[pos:end])
+                pos = end
             else:
                 data = response[pos:end]
                 pos = end
@@ -118,9 +121,22 @@ def dns_records(response):
     return sections
 
 
-def dns_query(port, name, typ=1, tcp=False, records=False):
-    question = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
-    data = struct.pack('>6H', 0x1234, 0x100, 1, 0, 0, 0) + question + struct.pack('>HH', typ, 1)
+def wire_name(name):
+    return b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
+
+
+def opt_record(size=1232, version=0, flags=0, options=b'', owner=b'\0', rdlen=None):
+    return owner + struct.pack('>HHIH', 41, size, version << 16 | flags,
+                               len(options) if rdlen is None else rdlen) + options
+
+
+def query_packet(name=HOST, typ=1, cls=1, flags=0x100, additional=(), answer=(), authority=(), tail=b''):
+    question = wire_name(name) + struct.pack('>HH', typ, cls)
+    return (struct.pack('>6H', 0x1234, flags, 1, len(answer), len(authority), len(additional))
+            + question + b''.join(answer + authority + additional) + tail)
+
+
+def exchange(port, data, tcp=False):
     with socket.socket(type=socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(2)
         sock.connect(('127.0.0.1', port))
@@ -130,11 +146,101 @@ def dns_query(port, name, typ=1, tcp=False, records=False):
         else:
             sock.sendall(data)
             response = sock.recv(4096)
+    return response
+
+
+def dns_query(port, name, typ=1, tcp=False, records=False):
+    response = exchange(port, query_packet(name, typ), tcp)
     ident, flags, questions, answers, authority, _ = struct.unpack('>6H', response[:12])
     assert ident == 0x1234 and flags & 0x8000 and not flags & 0x80
     if records:
         return flags, *dns_records(response)
     return flags, questions, answers, authority
+
+
+def test_edns(port, expected_ns, soa, large):
+    ns_records = [(HOST, 2, 3600, name) for name in expected_ns]
+
+    def check(packet, tcp=False, rcode=0, opt=True, do=False, tc=False):
+        response = exchange(port, packet, tcp)
+        ident, flags, qd, an, ns, ar = struct.unpack_from('>6H', response)
+        assert ident == 0x1234 and flags & 0x8000 and not flags & 0x80
+        assert not flags & 0x20  # never claim DNSSEC validation
+        assert bool(flags & 0x200) == tc, (flags, tc)
+        answers, authority, additional = dns_records(response)
+        if opt:
+            assert additional == [('', 41, (rcode >> 4) << 24 | (0x8000 if do else 0), (1232, b''))], additional
+        else:
+            assert not additional
+        assert flags & 15 == rcode & 15, (flags, rcode)
+        if qd == 1:
+            _, end = dns_name(packet, 12)
+            assert response[12:end+4] == packet[12:end+4]
+        return response, answers, authority
+
+    for tcp in (False, True):
+        for size in (0, 511, 512, 1232, 4096, 65535):
+            # Large NS sets truncate at legacy limits but fit with EDNS 1232.
+            tc = large and not tcp and size < 1232
+            response, answers, authority = check(query_packet(typ=2, additional=(opt_record(size),)), tcp, tc=tc)
+            assert answers == ([] if tc else ns_records) and not authority
+            if not tcp:
+                assert len(response) <= min(1232, max(512, size))
+        # Unknown option, zero-length option, padding and reserved EDNS flags.
+        options = struct.pack('>HH', 65001, 3) + b'abc' + struct.pack('>HH', 65002, 0)
+        options += struct.pack('>HH', 12, 16) + bytes(16)
+        response, answers, authority = check(query_packet(typ=2, flags=0x110,
+            additional=(opt_record(flags=0xffff, options=options),)), tcp, do=True)
+        assert answers == ns_records and not authority and struct.unpack_from('>H', response, 2)[0] & 0x10
+        for version in (1, 255):
+            _, answers, authority = check(query_packet(typ=2, additional=(opt_record(version=version),)), tcp, rcode=16)
+            assert not answers and not authority
+        for name, typ, cls, rcode in ((HOST, 6, 1, 0), ('x9.'+HOST, 1, 1, 0),
+                ('x99.'+HOST, 1, 1, 3), ('outside.example.com', 1, 1, 5), (HOST, 1, 3, 5),
+                (HOST, 252, 1, 5), (HOST, 251, 1, 5)):
+            _, answers, authority = check(query_packet(name, typ, cls, additional=(opt_record(),)), tcp, rcode=rcode)
+            if typ == 6:
+                assert answers == [(HOST, 6, 3600, soa)] and not authority
+            elif rcode in (0, 3):
+                assert not answers and authority == [(HOST, 6, 60, soa)]
+            else:
+                assert not answers and not authority
+        # Unknown opcode must be echoed, with NOTIMP and OPT.
+        response, _, _ = check(query_packet(flags=0x7900, additional=(opt_record(),)), tcp, rcode=4)
+        assert struct.unpack_from('>H', response, 2)[0] & 0x7800 == 0x7800
+        # A non-OPT additional RR with a compressed owner is safely skipped.
+        extra = b'\xc0\x0c' + struct.pack('>HHIH', 65000, 1, 0, 2) + b'xx'
+        _, answers, _ = check(query_packet(typ=2, additional=(extra, opt_record())), tcp)
+        assert answers == ns_records
+        # Reject malformed EDNS with an OPT in FORMERR when recognizable.
+        for packet in (
+                query_packet(additional=(opt_record(), opt_record())),
+                query_packet(additional=(opt_record(owner=wire_name('bad')),)),
+                query_packet(additional=(opt_record(options=b'\x00'),)),
+                query_packet(additional=(opt_record(options=struct.pack('>HH', 65000, 5) + b'x'),)),
+                query_packet(additional=(opt_record(rdlen=1),)),
+                query_packet(answer=(opt_record(),)),
+                query_packet(authority=(opt_record(),)),
+                query_packet(additional=(opt_record(),), tail=b'x')):
+            _, answers, authority = check(packet, tcp, rcode=1)
+            assert not answers and not authority
+        # Invalid compression, truncated record header, undeclared tail.
+        for packet in (query_packet(additional=(b'\xc0\xff',)),
+                       query_packet(additional=(b'\0\x00\x29',)),
+                       query_packet(tail=b'xyz')):
+            check(packet, tcp, rcode=1, opt=False)
+        # RFC 9619: empty QUERY is allowed; multiple questions are not.
+        empty = struct.pack('>6H', 0x1234, 0x100, 0, 0, 0, 1) + opt_record()
+        _, answers, authority = check(empty, tcp)
+        assert not answers and not authority
+        check(struct.pack('>6H', 0x1234, 0x100, 2, 0, 0, 0), tcp, rcode=1, opt=False)
+        # No OPT in responses to classic DNS.
+        check(query_packet(typ=2), tcp, opt=False, tc=large and not tcp)
+        # Overlong name and compressed first question cannot be parsed.
+        header = struct.pack('>6H', 0x1234, 0x100, 1, 0, 0, 0)
+        for question in (b'\xc0\x0c', wire_name('.'.join(['a'*63]*4))):
+            check(header + question + struct.pack('>HH', 1, 1), tcp, rcode=1, opt=False)
+    print('PASS: EDNS0 UDP/TCP, payload negotiation, OPT/DO/CD, BADVERS, FORMERR, negative answers, truncation, classic DNS')
 
 
 def run(testnet, ns_args, expected_ns, truncated=False):
@@ -193,6 +299,8 @@ def run(testnet, ns_args, expected_ns, truncated=False):
                         assert authority == [(HOST, 6, 60, soa)]
                     flags, q, a, ns = dns_query(port, 'unrelated.example.com', tcp=tcp)
                     assert flags & 15 == 5
+                if not testnet:
+                    test_edns(port, expected_ns, soa, truncated)
                 t.join(12)
                 assert not t.is_alive() and not errors, errors
                 # The mock has completed its handshake; allow the worker to commit.
